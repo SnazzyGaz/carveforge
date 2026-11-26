@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   computeDropCutterSurface,
-  offsetPolylineMm,
   postProcessGcode,
   runCamPipeline,
   runPreflightAudit,
@@ -213,49 +212,6 @@ describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () =
     expect(checks.some((c) => c.code === 'CLAMP_COLLISION' && c.severity === 'fail')).toBe(true);
   });
 
-  it('5. SVG outside profile on letter "O" offsets outer ring outward, inner hole inward, and preserves sharp 90° corners', () => {
-    // Build a 100x100mm mask of a square "O" frame: outer 20..80mm, inner hole 35..65mm
-    const mw = 101;
-    const mh = 101;
-    const mask = new Uint8Array(mw * mh);
-    for (let y = 0; y < mh; y++) {
-      for (let x = 0; x < mw; x++) {
-        const inOuter = x >= 20 && x <= 80 && y >= 20 && y <= 80;
-        const inHole = x >= 35 && x <= 65 && y >= 35 && y <= 65;
-        mask[y * mw + x] = inOuter && !inHole ? 1 : 0;
-      }
-    }
-    const maskCtx = { mask, mw, mh, m: 0, iw: 100, ih: 100, pxSizeMm: 1 };
-    const r = 3.0; // tool radius
-
-    // Outer square CCW
-    const outer: Array<[number, number]> = [
-      [20, 20],
-      [80, 20],
-      [80, 80],
-      [20, 80],
-      [20, 20],
-    ];
-    const outerOff = offsetPolylineMm(outer, r, true, maskCtx);
-    // Must expand to 17..83mm (EXACT 90° miter, NOT clipped inward to 17.88..82.12!)
-    const outerXs = outerOff.map((p) => p[0]);
-    expect(Math.min(...outerXs)).toBeCloseTo(17.0, 2);
-    expect(Math.max(...outerXs)).toBeCloseTo(83.0, 2);
-
-    // Inner hole (even if wound CCW just like outer!) MUST offset INWARD into the hole (38..62mm), NEVER into the letter (32..68mm)!
-    const hole: Array<[number, number]> = [
-      [35, 35],
-      [65, 35],
-      [65, 65],
-      [35, 65],
-      [35, 35],
-    ];
-    const holeOff = offsetPolylineMm(hole, r, true, maskCtx);
-    const holeXs = holeOff.map((p) => p[0]);
-    expect(Math.min(...holeXs)).toBeCloseTo(38.0, 2);
-    expect(Math.max(...holeXs)).toBeCloseTo(62.0, 2);
-  });
-
   it('6. Production export uses true physical stepover (<= 0.15mm for R0.5 TBN) and uncapped cutter kernel on small boards', () => {
     const w = 120;
     const h = 120;
@@ -404,44 +360,5 @@ describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () =
       }),
     );
     expect(res.preflight.some((c) => c.code === 'VCARVE_WRONG_BIT' && c.severity === 'fail')).toBe(true);
-  });
-
-  it('10. 5-point star outside offset with 1/4" endmill rolls in circular arcs around every sharp tip (0mm tip clipping)', () => {
-    const cx = 50;
-    const cy = 50;
-    const outerR = 40;
-    const innerR = 16;
-    const toolR = 3.175; // 1/4" endmill
-    const star: Array<[number, number]> = [];
-    const tips: Array<[number, number]> = [];
-    for (let i = 0; i < 10; i++) {
-      const ang = (i * Math.PI) / 5;
-      const rad = i % 2 === 0 ? outerR : innerR;
-      const pt: [number, number] = [cx + rad * Math.cos(ang), cy + rad * Math.sin(ang)];
-      star.push(pt);
-      if (i % 2 === 0) tips.push(pt);
-    }
-    star.push(star[0]);
-
-    const offset = offsetPolylineMm(star, toolR, true);
-    expect(offset.length).toBeGreaterThan(star.length + 20); // arc segments added around all 5 tips
-
-    // Check EVERY segment continuously: no segment may approach closer than `toolR` to ANY sharp star tip!
-    for (const [tx, ty] of tips) {
-      let minDistToTip = Infinity;
-      for (let i = 1; i < offset.length; i++) {
-        const [ax, ay] = offset[i - 1];
-        const [bx, by] = offset[i];
-        const vx = bx - ax;
-        const vy = by - ay;
-        const l2 = vx * vx + vy * vy;
-        const t = l2 > 1e-12 ? Math.min(1, Math.max(0, ((tx - ax) * vx + (ty - ay) * vy) / l2)) : 0;
-        const d = Math.hypot(ax + t * vx - tx, ay + t * vy - ty);
-        if (d < minDistToTip) minDistToTip = d;
-      }
-      // Circular arc maintains tool center at ~3.175mm from the tip (tolerance 0.02mm for 10° chord sag)
-      expect(minDistToTip).toBeGreaterThanOrEqual(toolR - 0.02);
-      expect(minDistToTip).toBeLessThanOrEqual(toolR + 0.05);
-    }
   });
 });

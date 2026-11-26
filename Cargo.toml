@@ -7,6 +7,7 @@ members = [
     "crates/cnc-post",
     "crates/cnc-daemon",
     "crates/cnc-virtual-machine",
+    "crates/cnc-verify",
 ]
 
 [workspace.package]

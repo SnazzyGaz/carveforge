@@ -6,6 +6,7 @@
 apps/ui/node_modules/
 apps/ui/dist/
 apps/ui/.vite/
+*.tsbuildinfo
 
 # OS & editor files
 .DS_Store

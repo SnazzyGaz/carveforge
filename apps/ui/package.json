@@ -7,9 +7,13 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify:corpus": "cargo build --release -q -p cnc-verify --manifest-path ../../Cargo.toml && esbuild scripts/verifyCorpus.ts --bundle --platform=node --format=cjs --outfile=../../target/verify-corpus/run.cjs --log-level=warning && node ../../target/verify-corpus/run.cjs"
   },
   "dependencies": {
+    "clipper-lib": "^6.4.2",
+    "d3-contour": "^4.0.2",
+    "d3-delaunay": "^6.0.4",
     "fast-png": "^6.2.0",
     "lucide-react": "^0.474.0",
     "react": "^19.0.0",
@@ -18,10 +22,13 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
+    "@types/d3-contour": "^3.0.6",
+    "@types/d3-delaunay": "^6.0.4",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@types/three": "^0.172.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.12",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.11",

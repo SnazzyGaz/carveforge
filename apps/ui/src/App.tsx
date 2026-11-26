@@ -61,6 +61,7 @@ import {
   type SvgPuffProfile,
   type SvgVectorDocument,
   type Tool,
+  type Toolpath,
 } from './engine/types';
 import {
   SAMPLE_SVGS,
@@ -89,9 +90,15 @@ import { InfoTooltip } from './components/InfoTooltip';
 import { NumericInput } from './components/NumericInput';
 import { ToolCribModal } from './components/ToolCribModal';
 import { SignStudioModal } from './components/SignStudioModal';
+import { buildVerifyJob, type VerifyReport } from './engine/verifyPackage';
+import { AskDialog, type AskOptions, type AskRequest } from './components/AskDialog';
 
 type WorkspaceTab = 'relief' | 'cam' | 'simulate' | 'machine';
 type DisplayUnit = 'mm' | 'in';
+/** One file of a streamed job: everything cut with one bit. */
+type JobStage = { gcode: string; toolLabel: string; toolNumber: number; ops: string };
+/** What the checker compares each stage against, frozen when the job starts. */
+type JobSnapshot = Omit<Parameters<typeof buildVerifyJob>[0], 'gcode' | 'precedingGcode' | 'includeExpected'>;
 
 const DAEMON_URL = (() => {
   if (typeof window === 'undefined') return 'http://127.0.0.1:7410';
@@ -264,6 +271,10 @@ export default function App() {
     setToastMsg(msg);
     window.setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 4500);
   }, []);
+
+  // In-app confirmation dialog (replaces window.confirm / window.prompt).
+  const [askReq, setAskReq] = useState<AskRequest | null>(null);
+  const askUser = useCallback((o: AskOptions) => new Promise<boolean>((resolve) => setAskReq({ ...o, resolve })), []);
 
   // 3. CAM Operations & Feeds/Speeds State
   const [aggressiveness, setAggressiveness] = useState(0.5);
@@ -847,25 +858,80 @@ export default function App() {
   // Generates TRUE full-resolution physical stepover (e.g. 0.13mm for tapered ball nose — zero corduroy ridges!) on export!
   const handleExportProductionGcode = (splitPerTool: boolean) => {
     setExportingFullRes(true);
-    window.setTimeout(() => {
+    window.setTimeout(async () => {
       try {
         const prod = runCamPipeline(targetRelief, stock, machine, clamps, {
           ...camConfig,
           fullResProduction: true,
         });
-        if (splitPerTool && prod.toolpaths.length > 1) {
-          const files = postProcessPerToolFiles(projectName, prod.toolpaths, stock, dialect, machine);
-          files.forEach((f, idx) => {
-            window.setTimeout(() => downloadText(f.filename, f.gcode), idx * 180);
-          });
-          flashToast(`Exported ${files.length} full-resolution per-tool G-code files (safe Z re-zero between bits!).`);
-        } else {
-          const code = postProcessGcode(projectName, prod.toolpaths, stock, dialect, machine);
-          const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'carveforge';
-          const ext = dialect === 'linux_cnc' ? 'ngc' : dialect === 'mach34' ? 'tap' : 'nc';
-          downloadText(`${slug}_${dialect}_fullres.${ext}`, code);
-          flashToast(`Exported full-resolution production G-code (${code.split('\n').length.toLocaleString()} lines).`);
+        const blocking = prod.preflight.filter((c) => c.severity === 'fail');
+        if (
+          blocking.length &&
+          !(await askUser({
+            title: `Pre-flight found ${blocking.length} blocking problem(s)`,
+            body: blocking.map((c) => `• ${c.title}`).join('\n'),
+            confirmLabel: 'Export anyway',
+            danger: true,
+          }))
+        ) {
+          setCamResult(prod);
+          return;
         }
+        const split = splitPerTool && prod.toolpaths.length > 1;
+        const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'carveforge';
+        const ext = dialect === 'linux_cnc' ? 'ngc' : dialect === 'mach34' ? 'tap' : 'nc';
+        const files = split
+          ? postProcessPerToolFiles(projectName, prod.toolpaths, stock, dialect, machine).map((f) => ({ filename: f.filename, gcode: f.gcode }))
+          : [{ filename: `${slug}_${dialect}_fullres.${ext}`, gcode: postProcessGcode(projectName, prod.toolpaths, stock, dialect, machine) }];
+        // Files leave CarveForge here, so run the same independent check the Start button uses (when the daemon is up).
+        // Per-tool files are each checked with the earlier files already cut, in the order they will run.
+        let checked = 'NOT checked — start cnc-daemon to run the independent checker before cutting.';
+        if (daemonConnected) {
+          try {
+            const failures: string[] = [];
+            let ran = 0;
+            for (let i = 0; i < files.length; i++) {
+              const pkg = await buildVerifyJob({
+                gcode: files[i].gcode,
+                relief: targetRelief,
+                stock,
+                toolpaths: prod.toolpaths,
+                clamps,
+                cfg: camConfig,
+                precedingGcode: files.slice(0, i).map((f) => f.gcode),
+                includeExpected: i === files.length - 1,
+              });
+              const vr = await fetch(`${DAEMON_URL}/api/verify`, { method: 'POST', headers: daemonHeaders(), body: JSON.stringify(pkg) });
+              if (!vr.ok) break;
+              const report: VerifyReport = await vr.json();
+              ran++;
+              if (!report.passed) failures.push(`${files[i].filename}: ${report.summary}`);
+            }
+            if (ran === files.length) {
+              if (
+                failures.length &&
+                !(await askUser({
+                  title: 'The independent checker did NOT pass this job',
+                  body: failures.join('\n\n'),
+                  confirmLabel: 'Export anyway',
+                  danger: true,
+                }))
+              )
+                return;
+              checked = failures.length ? 'checker FAILED (exported on request).' : 'checker passed.';
+            }
+          } catch {
+            /* daemon unreachable: export proceeds, marked as not checked */
+          }
+        }
+        files.forEach((f, idx) => {
+          window.setTimeout(() => downloadText(f.filename, f.gcode), idx * 180);
+        });
+        flashToast(
+          split
+            ? `Exported ${files.length} per-tool G-code files (re-zero Z between bits) — ${checked}`
+            : `Exported G-code (${files[0].gcode.split('\n').length.toLocaleString()} lines) — ${checked}`,
+        );
       } finally {
         setExportingFullRes(false);
       }
@@ -1144,6 +1210,11 @@ export default function App() {
           payload.action === 'estop' || payload.action === 'hold'
             ? `CRITICAL: E-STOP/HOLD REJECTED (${errText}) — HIT YOUR PHYSICAL E-STOP IMMEDIATELY!`
             : `Daemon rejected "${payload.action}": ${errText}`;
+        if (res.status === 409 && payload.action !== 'estop' && payload.action !== 'hold') {
+          // Refused because a job/probe is running: the machine itself is fine, so don't flag an alarm.
+          flashToast(errText);
+          return;
+        }
         setDaemonAlert(msg);
         setMachineStatus((prev) => ({ ...prev, state: 'Alarm', last_message: msg }));
         return;
@@ -1227,6 +1298,160 @@ export default function App() {
     });
   };
 
+  // ---- Streaming to the daemon: one checked file per bit ----
+  // phase: 'starting' while a stage is being checked / sent (status updates are ignored), 'running' once the
+  // daemon accepted it. Completion = Idle with every line of THIS stage sent.
+  const jobRef = useRef<{ stages: JobStage[]; running: number; phase: 'starting' | 'running'; lineTotal: number; snap: JobSnapshot } | null>(null);
+  const [bitChange, setBitChange] = useState<{ next: number; total: number; stage: JobStage } | null>(null);
+
+  const splitStages = (tps: Toolpath[]): JobStage[] => {
+    const groups: Toolpath[][] = [];
+    for (const tp of tps) {
+      const last = groups[groups.length - 1];
+      if (last && last[0].tool.tool_number === tp.tool.tool_number) last.push(tp);
+      else groups.push([tp]);
+    }
+    return groups.map((g, i) => ({
+      gcode: postProcessGcode(groups.length > 1 ? `${projectName} — bit ${i + 1} of ${groups.length}` : projectName, g, stock, dialect, machine),
+      toolLabel: `T${g[0].tool.tool_number} ${g[0].tool.name.split('—')[0].trim()}`,
+      toolNumber: g[0].tool.tool_number,
+      ops: g.map((t) => t.name).join(', '),
+    }));
+  };
+
+  /** Runs the independent checker on one stage (earlier stages simulated first), then streams it. */
+  /** Resolves to the number of lines the daemon accepted, or 0 if the stage was not started. */
+  const verifyAndStream = async (stages: JobStage[], idx: number, snap: JobSnapshot): Promise<number> => {
+    const stage = stages[idx];
+    const multi = stages.length > 1;
+    let report: VerifyReport;
+    try {
+      flashToast(multi ? `Checking bit ${idx + 1} of ${stages.length} against the design…` : 'Checking every move against the design (independent checker)…');
+      const pkg = await buildVerifyJob({
+        gcode: stage.gcode,
+        ...snap,
+        precedingGcode: stages.slice(0, idx).map((st) => st.gcode),
+        includeExpected: idx === stages.length - 1,
+      });
+      const vr = await fetch(`${DAEMON_URL}/api/verify`, { method: 'POST', headers: daemonHeaders(), body: JSON.stringify(pkg) });
+      if (!vr.ok) {
+        const t = await vr.text().catch(() => `HTTP ${vr.status}`);
+        setDaemonAlert(`Checker could not run (${t}) — job NOT started.`);
+        return 0;
+      }
+      report = await vr.json();
+    } catch (e) {
+      setDaemonConnected(false);
+      setDaemonAlert(`Lost connection to cnc-daemon while checking (${e instanceof Error ? e.message : 'network error'}) — job NOT started.`);
+      return 0;
+    }
+    let override: string | undefined;
+    if (!report.passed) {
+      const top = report.findings
+        .filter((f) => f.kind !== 'leftover')
+        .slice(0, 5)
+        .map((f) => (f.line > 0 ? `• G-code line ${f.line}: ${f.message}` : `• ${f.message}`))
+        .join('\n');
+      const ok = await askUser({
+        title: multi ? `Checker did NOT pass bit ${idx + 1} of ${stages.length}` : 'The independent checker did NOT pass this job',
+        body: `${report.summary}\n\n${top}\n\nFix the design or settings and try again.`,
+        confirmLabel: 'Run unverified',
+        cancelLabel: 'Don\'t run',
+        danger: true,
+        requireText: 'RUN UNVERIFIED',
+      });
+      if (!ok) {
+        setDaemonAlert(`Job not started — checker: ${report.summary}`);
+        return 0;
+      }
+      override = 'RUN UNVERIFIED';
+    } else {
+      flashToast(`Checker passed: ${report.summary.replace(/^PASS — /, '').slice(0, 140)}`);
+    }
+    try {
+      const res = await fetch(`${DAEMON_URL}/api/machine/stream`, {
+        method: 'POST',
+        headers: daemonHeaders(),
+        body: JSON.stringify({ gcode: stage.gcode, override_unverified: override }),
+      });
+      if (res.ok) {
+        setDaemonAlert(null);
+        const started: MachineStatus = await res.json();
+        setMachineStatus(started);
+        flashToast(`Streaming ${multi ? `bit ${idx + 1} of ${stages.length} (${stage.toolLabel})` : 'full-res G-code'} — ${stage.gcode.split('\n').length.toLocaleString()} blocks.`);
+        return Math.max(1, started.line_total);
+      }
+      // A refused start (busy, not checked, empty) leaves the machine as it was: report it, don't fake an alarm.
+      const errText = await res.text().catch(() => `HTTP ${res.status}`);
+      const why =
+        res.status === 409
+          ? 'the machine is busy'
+          : res.status === 428
+            ? 'the checker approval is missing or expired — press Start again'
+            : res.status === 503
+              ? 'the machine is not connected'
+              : errText;
+      setDaemonAlert(`Job NOT started: ${why}.`);
+      setMachineStatus((prev) => ({ ...prev, last_message: `Job not started: ${errText}` }));
+      return 0;
+    } catch (e) {
+      setDaemonConnected(false);
+      const msg = `Lost connection to cnc-daemon starting job (${e instanceof Error ? e.message : 'network error'}) — NOT started!`;
+      setDaemonAlert(msg);
+      setMachineStatus((prev) => ({ ...prev, connected: false, last_message: msg }));
+      return 0;
+    }
+  };
+
+  // Watches the stream: when one bit's file has fully run, ask for the next bit.
+  useEffect(() => {
+    const job = jobRef.current;
+    if (!job || bitChange || job.phase !== 'running') return;
+    const st = machineStatus;
+    if (st.state === 'Alarm' || !st.connected || st.line_total !== job.lineTotal) {
+      // Stopped, reset, or another job replaced this one.
+      jobRef.current = null;
+      if (job.running < job.stages.length - 1) flashToast('Job stopped — the remaining bits were cancelled.');
+      return;
+    }
+    if (st.state === 'Idle' && st.line_current >= st.line_total) {
+      const next = job.running + 1;
+      if (next >= job.stages.length) {
+        jobRef.current = null;
+        if (job.stages.length > 1) flashToast(`All ${job.stages.length} bits done.`);
+        return;
+      }
+      setBitChange({ next, total: job.stages.length, stage: job.stages[next] });
+    }
+  }, [machineStatus, bitChange, flashToast]);
+
+  const continueAfterBitChange = async () => {
+    const job = jobRef.current;
+    const bc = bitChange;
+    if (!job || !bc) return;
+    job.phase = 'starting'; // the old "completed" status must not re-open this prompt while checking
+    setBitChange(null);
+    setExportingFullRes(true);
+    try {
+      // Clamps may have been moved during the bit change: check against the current ones.
+      job.snap = { ...job.snap, clamps };
+      const total = await verifyAndStream(job.stages, bc.next, job.snap);
+      if (total > 0) {
+        Object.assign(job, { running: bc.next, phase: 'running', lineTotal: total });
+      } else {
+        setBitChange(bc); // keep the prompt so it can be retried or cancelled
+      }
+    } finally {
+      setExportingFullRes(false);
+    }
+  };
+
+  const cancelRemainingBits = () => {
+    jobRef.current = null;
+    setBitChange(null);
+    flashToast('Remaining bits cancelled.');
+  };
+
   // Start Carving ALWAYS builds & streams FULL-RESOLUTION production G-code (never coarse 0.8mm preview G-code!)
   const handleRunJob = async () => {
     const usingDaemon = daemonConnected || daemonEverConnectedRef.current || machineStatus.mode !== 'browser_sim';
@@ -1252,30 +1477,27 @@ export default function App() {
       if (!fullResGcode) return;
 
       if (usingDaemon) {
-        try {
-          const res = await fetch(`${DAEMON_URL}/api/machine/stream`, {
-            method: 'POST',
-            headers: daemonHeaders(),
-            body: JSON.stringify({ gcode: fullResGcode }),
+        // GRBL has no tool changer: a job with several bits runs one checked file per bit, with a guided bit
+        // change and Z re-zero in between.
+        const stages = splitStages(prod.toolpaths);
+        const snap: JobSnapshot = { relief: targetRelief, stock, toolpaths: prod.toolpaths, clamps, cfg: camConfig };
+        if (stages.length > 1) {
+          const ok = await askUser({
+            title: `This job uses ${stages.length} bits`,
+            body:
+              `It runs as ${stages.length} files, one per bit:\n` +
+              stages.map((st, i) => `${i + 1}. ${st.toolLabel} — ${st.ops}`).join('\n') +
+              `\n\nFit ${stages[0].toolLabel} and zero X, Y and Z first. After each file CarveForge stops and asks you to change the bit and re-zero Z only.`,
+            confirmLabel: 'Check and start bit 1',
           });
-          if (res.ok) {
-            setDaemonAlert(null);
-            setMachineStatus(await res.json());
-            flashToast(`Streaming full-res G-code (${fullResGcode.split('\n').length.toLocaleString()} blocks) to CNC.`);
-            return;
-          }
-          const errText = await res.text().catch(() => `HTTP ${res.status}`);
-          const msg = `Daemon rejected job stream: ${errText}`;
-          setDaemonAlert(msg);
-          setMachineStatus((prev) => ({ ...prev, state: 'Alarm', last_message: msg }));
-          return;
-        } catch (e) {
-          setDaemonConnected(false);
-          const msg = `Lost connection to cnc-daemon starting job (${e instanceof Error ? e.message : 'network error'}) — NOT started!`;
-          setDaemonAlert(msg);
-          setMachineStatus((prev) => ({ ...prev, connected: false, state: 'Alarm', last_message: msg }));
-          return;
+          if (!ok) return;
         }
+        setBitChange(null);
+        jobRef.current = { stages, running: 0, phase: 'starting', lineTotal: 0, snap };
+        const total = await verifyAndStream(stages, 0, snap);
+        if (total > 0 && jobRef.current) Object.assign(jobRef.current, { phase: 'running', lineTotal: total });
+        else jobRef.current = null;
+        return;
       }
 
       setSimProgress(0);
@@ -3435,6 +3657,37 @@ export default function App() {
           }}
           onClose={() => setShowToolCrib(false)}
         />
+      )}
+
+      {askReq && <AskDialog req={askReq} onDone={() => setAskReq(null)} />}
+
+      {/* GUIDED BIT CHANGE between per-bit files (non-blocking so jog / probe / zero stay usable) */}
+      {bitChange && (
+        <div role="region" aria-label="Bit change" className="fixed bottom-4 right-4 z-50 w-96 rounded-2xl bg-slate-900 border border-amber-500/60 p-5 shadow-2xl space-y-3">
+          <h2 className="text-sm font-bold text-amber-300">
+            Bit {bitChange.next} of {bitChange.total} done — change the bit
+          </h2>
+          <ol className="text-xs text-slate-300 space-y-1.5 list-decimal list-inside leading-relaxed">
+            <li>Spindle stopped? Then fit <strong className="text-white">{bitChange.stage.toolLabel}</strong>.</li>
+            <li>
+              Re-zero <strong>Z only</strong> on the stock top (Z probe or paper touch-off). Don&apos;t touch the X/Y zero.
+            </li>
+            <li>Press Continue: the next file is checked, then started.</li>
+          </ol>
+          <div className="text-[11px] text-slate-500">Next: {bitChange.stage.ops}</div>
+          <div className="flex gap-2 justify-end">
+            <button onClick={cancelRemainingBits} className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer">
+              Cancel remaining
+            </button>
+            <button
+              onClick={continueAfterBitChange}
+              disabled={exportingFullRes || machineStatus.state !== 'Idle'}
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Continue with bit {bitChange.next + 1}
+            </button>
+          </div>
+        </div>
       )}
 
       {/* FIRST-TIME CNC NOOB QUICK-START MODAL */}

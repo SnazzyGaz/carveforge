@@ -1,0 +1,158 @@
+/**
+ * Builds the package the independent checker (cnc-verify, via the daemon's /api/verify) needs: the exact G-code, the
+ * tools, the stock, the clamps, and the design's PROTECTION map (the lowest Z each spot may legitimately be cut to)
+ * derived from the design itself — the relief surface and the SVG shapes with each operation's depth — never from the
+ * generator's own toolpaths.
+ */
+import type { Heightfield, Stock, Toolpath, ClampZone, Tool } from './types';
+import type { CamPipelineConfig } from './camEngine';
+import { regionFromSvg, pointInRegion, makeBoundaryDistance } from './svgToolpaths';
+
+/** `data_b64`: little-endian float32 per cell, NaN = no constraint (4 bytes/cell instead of ~10 in JSON). */
+export interface VerifyGrid {
+  cols: number;
+  rows: number;
+  data_b64: string;
+}
+
+export interface VerifyJobPackage {
+  gcode: string;
+  stock: { width_mm: number; height_mm: number; thickness_mm: number; origin: string };
+  tools: { tool_number: number; kind: Tool['kind']; diameter_mm: number; flute_length_mm: number; name: string }[];
+  protect: VerifyGrid;
+  expected: VerifyGrid | null;
+  clamps: { x_min_mm: number; y_min_mm: number; x_max_mm: number; y_max_mm: number; height_above_stock_mm: number; name: string }[];
+  cell_mm: number;
+  /** Earlier per-tool files already cut on this board, simulated first. */
+  preceding_gcode: string[];
+}
+
+export interface VerifyFinding {
+  kind: string;
+  line: number;
+  x_mm: number;
+  y_mm: number;
+  amount_mm: number;
+  message: string;
+}
+
+export interface VerifyReport {
+  passed: boolean;
+  gcode_sha256: string;
+  summary: string;
+  max_gouge_mm: number;
+  max_leftover_mm: number;
+  leftover_area_mm2: number;
+  findings: VerifyFinding[];
+}
+
+function sampleRelief(hf: Heightfield, x: number, y: number): number {
+  const u = Math.min(1, Math.max(0, x / Math.max(1e-6, hf.size_x_mm))) * (hf.width - 1);
+  const v = Math.min(1, Math.max(0, y / Math.max(1e-6, hf.size_y_mm))) * (hf.height - 1);
+  const x0 = Math.floor(u), y0 = Math.floor(v);
+  const x1 = Math.min(hf.width - 1, x0 + 1), y1 = Math.min(hf.height - 1, y0 + 1);
+  const fx = u - x0, fy = v - y0;
+  const d = hf.data;
+  const top = d[y0 * hf.width + x0] * (1 - fx) + d[y0 * hf.width + x1] * fx;
+  const bot = d[y1 * hf.width + x0] * (1 - fx) + d[y1 * hf.width + x1] * fx;
+  return top * (1 - fy) + bot * fy;
+}
+
+function f32Base64(a: Float32Array): string {
+  const bytes = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)));
+  return btoa(bin);
+}
+
+const yieldToUi = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/**
+ * Async so a big board doesn't freeze the page: it yields to the browser every few rows.
+ * `precedingGcode`: earlier per-tool files of the same job; `includeExpected` false for an intermediate file
+ * (leftover is only meaningful once the last bit has run).
+ */
+export async function buildVerifyJob(args: {
+  gcode: string;
+  relief: Heightfield;
+  stock: Stock;
+  toolpaths: Toolpath[];
+  clamps: ClampZone[];
+  cfg: CamPipelineConfig;
+  precedingGcode?: string[];
+  includeExpected?: boolean;
+}): Promise<VerifyJobPackage> {
+  const { gcode, relief, stock, toolpaths, clamps, cfg } = args;
+  const W = stock.width_mm, H = stock.height_mm;
+  // ~1 M design cells at most (4 MB as float32); simulation cell sized for about 2 M cells.
+  const designCell = Math.max(0.1, Math.sqrt((W * H) / 1.0e6));
+  const simCell = Math.max(0.1, Math.min(0.3, Math.sqrt((W * H) / 2e6)));
+  const cols = Math.ceil(W / designCell), rows = Math.ceil(H / designCell);
+
+  const has3d = cfg.enableRoughing || cfg.enableFinishing;
+  const svgOn = Boolean(cfg.svgDoc && cfg.svgCarve?.enabled && cfg.svgTool);
+
+  // SVG operation: where it may cut, and how deep (design intent from the shape and the chosen mode/depth).
+  let svgAllowed: ((x: number, y: number) => number) | null = null;
+  if (svgOn && cfg.svgDoc && cfg.svgCarve && cfg.svgTool) {
+    const doc = cfg.svgDoc, sc = cfg.svgCarve, tool = cfg.svgTool;
+    const m = Math.max(0, Math.min(sc.marginMm, Math.min(W, H) * 0.35));
+    const iw = Math.max(10, W - m * 2), ih = Math.max(10, H - m * 2);
+    const toBoard = (nx: number, ny: number): [number, number] => [m + nx * iw, m + ny * ih];
+    const pxMm = Math.max(iw / Math.max(1, doc.maskWidth - 1), ih / Math.max(1, doc.maskHeight - 1));
+    const depth = Math.max(0.5, Math.min(sc.cutDepthMm, stock.thickness_mm));
+    const { region, open } = regionFromSvg(doc, toBoard, pxMm);
+    const dist = makeBoundaryDistance(region);
+    // Open strokes are engraved by Profile On: the bit may cut along them too. Each stroke becomes a there-and-back
+    // ring, so the fast boundary-distance index measures distance to the stroke itself.
+    const openDist = makeBoundaryDistance(
+      open.map((p) => [...p, ...[...p].reverse()].map(([x, y]) => ({ X: Math.round(x * 1000), Y: Math.round(y * 1000) }))),
+    );
+    const r = tool.diameter_mm / 2;
+    const tanHalf = tool.kind.kind === 'v_bit' ? Math.tan(((tool.kind.included_angle_deg / 2) * Math.PI) / 180) : 1;
+    svgAllowed = (x, y) => {
+      const inside = pointInRegion(region, x, y);
+      switch (sc.mode) {
+        case 'pocket': return inside ? -depth : 0;
+        case 'v_carve': return inside ? -Math.min(depth, tool.flute_length_mm || depth, dist([x, y]) / tanHalf) : 0;
+        case 'profile_outside': return inside ? 0 : -depth;
+        case 'profile_inside': return inside ? -depth : 0;
+        case 'profile_on':
+          return (region.length && dist([x, y]) <= r + 0.05) || (open.length && openDist([x, y]) <= r + 0.05) ? -depth : 0;
+        default: return 0;
+      }
+    };
+  }
+
+  const protect = new Float32Array(cols * rows);
+  const expected = cfg.enableFinishing && args.includeExpected !== false ? new Float32Array(cols * rows) : null;
+  let lastYield = performance.now();
+  for (let j = 0; j < rows; j++) {
+    if (performance.now() - lastYield > 30) {
+      await yieldToUi();
+      lastYield = performance.now();
+    }
+    for (let i = 0; i < cols; i++) {
+      const x = ((i + 0.5) * W) / cols, y = ((j + 0.5) * H) / rows;
+      // Each operation may cut down to its own floor; the lowest of them is what the design allows here.
+      const reliefZ = has3d ? sampleRelief(relief, x, y) : 0;
+      let allowed = has3d ? reliefZ : 0;
+      if (svgAllowed) allowed = Math.min(allowed, svgAllowed(x, y));
+      protect[j * cols + i] = allowed;
+      if (expected) expected[j * cols + i] = reliefZ;
+    }
+  }
+
+  const seen = new Map<number, Tool>();
+  for (const tp of toolpaths) if (!seen.has(tp.tool.tool_number)) seen.set(tp.tool.tool_number, tp.tool);
+  return {
+    gcode,
+    stock: { width_mm: W, height_mm: H, thickness_mm: stock.thickness_mm, origin: stock.origin },
+    tools: [...seen.values()].map((t) => ({ tool_number: t.tool_number, kind: t.kind, diameter_mm: t.diameter_mm, flute_length_mm: t.flute_length_mm, name: t.name })),
+    protect: { cols, rows, data_b64: f32Base64(protect) },
+    expected: expected ? { cols, rows, data_b64: f32Base64(expected) } : null,
+    clamps: clamps.map((c) => ({ x_min_mm: c.x_min_mm, y_min_mm: c.y_min_mm, x_max_mm: c.x_max_mm, y_max_mm: c.y_max_mm, height_above_stock_mm: c.height_above_stock_mm, name: c.name })),
+    cell_mm: Math.round(simCell * 1000) / 1000,
+    preceding_gcode: args.precedingGcode ?? [],
+  };
+}

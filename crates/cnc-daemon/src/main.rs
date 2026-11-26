@@ -1,7 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        DefaultBodyLimit, Query, State,
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
@@ -20,9 +20,11 @@ use cnc_post::{generate_setup_sheet, post_process_gcode, PostDialect};
 use cnc_relief::{apply_relief_modifiers, generate_sample_relief, Heightfield, ReliefModifiers};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
         Arc,
     },
@@ -76,6 +78,8 @@ enum SerialWorkerMsg {
     SendSequence(Vec<String>),
     RealtimeByte(u8),
     StreamJob(Vec<String>),
+    /// Clear an alarm: `$X`, preceded by a soft reset when GRBL is in a critical (limit) alarm.
+    Unlock,
     Disconnect,
 }
 
@@ -84,6 +88,18 @@ struct AppState {
     tx: broadcast::Sender<MachineStatus>,
     stream_lines: RwLock<Vec<String>>,
     serial_tx: Mutex<Option<Sender<SerialWorkerMsg>>>,
+    /// Incremented on every connect so an old worker thread exiting late never clears a newer connection.
+    conn_gen: AtomicU64,
+    /// Set once the last job block is acknowledged; cleared when the controller reports Idle (job truly finished).
+    job_draining: AtomicBool,
+    /// True while the worker is sending a job or command sequence (probe, trace).
+    job_active: AtomicBool,
+    /// Checker results by SHA-256 of the exact G-code text (the Start gate).
+    verified: RwLock<std::collections::HashMap<String, VerifiedEntry>>,
+    /// Serialises checker runs so concurrent requests can't multiply memory use.
+    verify_slot: Mutex<()>,
+    /// Set with `job_draining` when a probe/trace sequence (not a job) is finishing its moves.
+    draining_quiet: AtomicBool,
     auth_token: String,
     lan_mode: bool,
     extra_allowed_origins: Vec<String>,
@@ -152,7 +168,23 @@ struct MachineCommandRequest {
 #[derive(Deserialize)]
 struct StreamRequest {
     gcode: String,
+    /// Must equal `OVERRIDE_PHRASE` to stream a file the checker has not passed. Logged.
+    #[serde(default)]
+    override_unverified: Option<String>,
 }
+
+/// Typed confirmation required to run G-code that the independent checker has not passed.
+const OVERRIDE_PHRASE: &str = "RUN UNVERIFIED";
+
+#[derive(Clone)]
+struct VerifiedEntry {
+    passed: bool,
+    summary: String,
+    at: std::time::Instant,
+}
+
+/// A checker pass is good for one start within this window (the UI re-checks on every Start anyway).
+const VERIFY_VALID_FOR: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Serialize)]
 struct SerialPortInfo {
@@ -265,6 +297,12 @@ async fn main() {
         tx,
         stream_lines: RwLock::new(Vec::new()),
         serial_tx: Mutex::new(None),
+        conn_gen: AtomicU64::new(0),
+        job_draining: AtomicBool::new(false),
+        job_active: AtomicBool::new(false),
+        verified: RwLock::new(std::collections::HashMap::new()),
+        verify_slot: Mutex::new(()),
+        draining_quiet: AtomicBool::new(false),
         auth_token,
         lan_mode,
         extra_allowed_origins: extra_allowed_origins.clone(),
@@ -318,6 +356,8 @@ async fn main() {
         .route("/api/machine/status", get(get_status))
         .route("/api/machine/command", post(machine_command))
         .route("/api/machine/stream", post(start_stream))
+        // Verify packages carry design grids (compact base64 floats); only this route accepts large bodies.
+        .route("/api/verify", post(verify_job).layer(DefaultBodyLimit::max(96 * 1024 * 1024)))
         .route("/ws/machine", get(ws_handler))
         .layer(cors)
         .with_state(state);
@@ -466,6 +506,10 @@ async fn connect_machine(
 ) -> Result<Json<MachineStatus>, (StatusCode, String)> {
     require_auth(&headers, &state)?;
 
+    // Any new connect (virtual or hardware) supersedes the previous worker.
+    let gen = state.conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    state.job_draining.store(false, Ordering::SeqCst);
+    state.job_active.store(false, Ordering::SeqCst);
     if let Some(old_tx) = state.serial_tx.lock().await.take() {
         let _ = old_tx.send(SerialWorkerMsg::Disconnect);
     }
@@ -484,12 +528,23 @@ async fn connect_machine(
     let (mut reader_box, mut writer_box): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
         if let Some(addr) = port_name.strip_prefix("TCP-GRBL://") {
             let stream = TcpStream::connect_timeout(
-                &addr
-                    .parse()
-                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid TCP address: {}", e)))?,
+                &addr.parse().map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid TCP address: {}", e),
+                    )
+                })?,
                 Duration::from_millis(400),
             )
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to connect to {}: {}", addr, e)))?;
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Failed to connect to {}: {}", addr, e),
+                )
+            })?;
+            // Disable Nagle: GRBL's send-and-wait-for-`ok` protocol otherwise stalls ~40ms per line
+            // (Nagle + delayed ACK), capping TCP/WiFi streaming (emulator, FluidNC telnet) at ~25 lines/s.
+            let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(60)));
             let writer = stream
                 .try_clone()
@@ -499,7 +554,12 @@ async fn connect_machine(
             let port_handle = serialport::new(&port_name, baud)
                 .timeout(Duration::from_millis(60))
                 .open()
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to open {}: {}", port_name, e)))?;
+                .map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed to open {}: {}", port_name, e),
+                    )
+                })?;
             let writer = port_handle
                 .try_clone()
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -515,109 +575,220 @@ async fn connect_machine(
         st.port = port_name.clone();
         st.mode = "serial".into();
         st.state = "Idle".into();
-        st.last_message = format!("Connected to {} (Live GRBL 1.1 protocol bridge active)", port_name);
+        st.line_current = 0;
+        st.line_total = 0;
+        st.last_message = format!(
+            "Connected to {} (Live GRBL 1.1 protocol bridge active)",
+            port_name
+        );
         let _ = state.tx.send(st.clone());
     }
 
-    // Dedicated OS thread using persistent byte buffer framing (NEVER drops partial lines across read timeouts!)
     let worker_state = state.clone();
     let rt_handle = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
+        /// What each line we sent is waiting on, in send order (GRBL answers strictly in order).
+        enum Pending {
+            /// A streamed job block (1-based block number) and its size in GRBL's RX buffer.
+            Job { block: usize, bytes: usize },
+            /// A line of a short command sequence (probe, trace): always send-and-wait.
+            Seq,
+            Adhoc(String),
+        }
+        /// GRBL's serial RX buffer is 128 bytes; character counting keeps one byte spare (grbl stream.py).
+        const RX_BUDGET: usize = 127;
+        let line_bytes = |l: &str| l.len() + 1;
+
+        // Marks the controller as gone and, if this worker is still the current connection, drops its
+        // command channel so the API stops reporting success for commands that can no longer be delivered.
+        let shutdown = |msg: String| {
+            rt_handle.block_on(async {
+                if worker_state.conn_gen.load(Ordering::SeqCst) == gen {
+                    *worker_state.serial_tx.lock().await = None;
+                    worker_state.job_draining.store(false, Ordering::SeqCst);
+                    worker_state.job_active.store(false, Ordering::SeqCst);
+                    let mut st = worker_state.status.write().await;
+                    st.connected = false;
+                    st.state = "Alarm".into();
+                    st.spindle_rpm = 0;
+                    st.last_message = msg;
+                    let _ = worker_state.tx.send(st.clone());
+                }
+            });
+        };
+
         let mut rx_buf: Vec<u8> = Vec::with_capacity(512);
         let mut chunk = [0u8; 256];
         let mut job_queue: Vec<String> = Vec::new();
         let mut job_idx: usize = 0;
-        let mut awaiting_ok = false;
+        let mut job_is_stream = false;
+        let mut pending: VecDeque<Pending> = VecDeque::new();
         let mut last_poll = std::time::Instant::now();
+        // GRBL 1.1 limit alarms print "[MSG:Reset to continue]" and ignore every line (even `$X`) until Ctrl-X.
+        let mut critical_alarm = false;
+        let mut unlock_after_banner = false;
 
         loop {
             while let Ok(msg) = cmd_rx.try_recv() {
                 match msg {
                     SerialWorkerMsg::Disconnect => return,
                     SerialWorkerMsg::RealtimeByte(b) => {
-                        let _ = writer_box.write_all(&[b]);
-                        let _ = writer_box.flush();
+                        if writer_box
+                            .write_all(&[b])
+                            .and_then(|_| writer_box.flush())
+                            .is_err()
+                        {
+                            shutdown("Write to controller failed — connection lost!".into());
+                            return;
+                        }
                         if b == 0x18 {
+                            critical_alarm = false;
+                            // Soft reset flushes GRBL's buffers: nothing we sent will be answered.
                             job_queue.clear();
                             job_idx = 0;
-                            awaiting_ok = false;
+                            pending.clear();
+                            worker_state.job_draining.store(false, Ordering::SeqCst);
+                            worker_state.job_active.store(false, Ordering::SeqCst);
                         }
                     }
                     SerialWorkerMsg::SendLine(l) => {
-                        let _ = writeln!(writer_box, "{}", l.trim());
-                        let _ = writer_box.flush();
+                        let l = l.trim().to_string();
+                        if send_line(&mut writer_box, &l).is_err() {
+                            shutdown("Write to controller failed — connection lost!".into());
+                            return;
+                        }
+                        pending.push_back(Pending::Adhoc(l));
+                    }
+                    SerialWorkerMsg::Unlock => {
+                        if critical_alarm {
+                            // `$X` would be silently ignored: soft-reset first, send `$X` once GRBL re-announces.
+                            if writer_box.write_all(&[0x18]).and_then(|_| writer_box.flush()).is_err() {
+                                shutdown("Write to controller failed — connection lost!".into());
+                                return;
+                            }
+                            critical_alarm = false;
+                            unlock_after_banner = true;
+                            job_queue.clear();
+                            job_idx = 0;
+                            pending.clear();
+                        } else {
+                            if send_line(&mut writer_box, "$X").is_err() {
+                                shutdown("Write to controller failed — connection lost!".into());
+                                return;
+                            }
+                            pending.push_back(Pending::Adhoc("$X".into()));
+                        }
                     }
                     SerialWorkerMsg::SendSequence(lines) => {
-                        // Queue short synchronous sequences (e.g. safe Z-probe + G10 L20 + retract)
-                        if job_queue.is_empty() {
+                        if job_queue.len() <= job_idx {
                             job_queue = lines;
                             job_idx = 0;
-                            awaiting_ok = false;
+                            job_is_stream = false;
+                            worker_state.job_active.store(true, Ordering::SeqCst);
                         }
                     }
                     SerialWorkerMsg::StreamJob(lines) => {
-                        job_queue = lines;
-                        job_idx = 0;
-                        awaiting_ok = false;
+                        if job_queue.len() <= job_idx {
+                            job_queue = lines;
+                            job_idx = 0;
+                            job_is_stream = true;
+                            worker_state.job_active.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             }
 
-            if !awaiting_ok && job_idx < job_queue.len() {
-                let block = &job_queue[job_idx];
-                if writeln!(writer_box, "{}", block).is_ok() && writer_box.flush().is_ok() {
-                    awaiting_ok = true;
-                    job_idx += 1;
-                    let idx_now = job_idx;
-                    let total = job_queue.len();
-                    rt_handle.block_on(async {
-                        let mut st = worker_state.status.write().await;
-                        if total > 5 {
-                            st.state = "Run".into();
-                        }
-                        st.line_current = idx_now;
-                        st.line_total = total;
-                        let _ = worker_state.tx.send(st.clone());
-                    });
+            // Jobs: character counting — keep GRBL's 128-byte RX buffer topped up so the planner never starves
+            // on dense relief code. Sequences (probe, trace): send-and-wait, one line at a time.
+            let mut sent_any = false;
+            loop {
+                if job_idx >= job_queue.len() {
+                    break;
+                }
+                let in_flight: usize = pending
+                    .iter()
+                    .map(|p| match p {
+                        Pending::Job { bytes, .. } => *bytes,
+                        _ => 64, // unknown-size lines: be conservative
+                    })
+                    .sum();
+                let next = &job_queue[job_idx];
+                let fits = if job_is_stream {
+                    pending.iter().all(|p| matches!(p, Pending::Job { .. }))
+                        && (pending.is_empty() || in_flight + line_bytes(next) <= RX_BUDGET)
                 } else {
-                    rt_handle.block_on(async {
-                        let mut st = worker_state.status.write().await;
-                        st.connected = false;
-                        st.state = "Alarm".into();
-                        st.last_message = format!("Serial write error at block {} — paused safely.", job_idx);
-                        let _ = worker_state.tx.send(st.clone());
-                    });
+                    pending.is_empty()
+                };
+                if !fits {
+                    break;
+                }
+                if send_line(&mut writer_box, next).is_err() {
+                    shutdown(format!(
+                        "Write to controller failed at block {} — connection lost!",
+                        job_idx + 1
+                    ));
                     return;
                 }
-            } else if !awaiting_ok && !job_queue.is_empty() && job_idx >= job_queue.len() {
-                let was_job = job_queue.len() > 5;
-                job_queue.clear();
+                pending.push_back(if job_is_stream {
+                    Pending::Job { block: job_idx + 1, bytes: line_bytes(next) }
+                } else {
+                    Pending::Seq
+                });
+                job_idx += 1;
+                sent_any = true;
+            }
+            if sent_any && job_is_stream {
+                let (idx_now, total) = (job_idx, job_queue.len());
                 rt_handle.block_on(async {
                     let mut st = worker_state.status.write().await;
-                    st.state = "Idle".into();
-                    if was_job {
-                        st.last_message = "Hardware job completed cleanly.".into();
-                    }
+                    st.line_current = idx_now;
+                    st.line_total = total;
                     let _ = worker_state.tx.send(st.clone());
                 });
             }
+            if pending.is_empty() && !job_queue.is_empty() && job_idx >= job_queue.len() {
+                // Every block acknowledged — but GRBL may still be executing its planner buffer.
+                let total = job_queue.len();
+                job_queue.clear();
+                job_idx = 0;
+                worker_state.job_active.store(false, Ordering::SeqCst);
+                if !job_is_stream {
+                    // A probe/trace sequence is "sent" but its moves are still running: stay busy until Idle.
+                    worker_state.draining_quiet.store(true, Ordering::SeqCst);
+                    worker_state.job_draining.store(true, Ordering::SeqCst);
+                }
+                if job_is_stream {
+                    worker_state.draining_quiet.store(false, Ordering::SeqCst);
+                    worker_state.job_draining.store(true, Ordering::SeqCst);
+                    rt_handle.block_on(async {
+                        let mut st = worker_state.status.write().await;
+                        st.last_message = format!(
+                            "All {} blocks sent — controller finishing buffered moves…",
+                            total
+                        );
+                        let _ = worker_state.tx.send(st.clone());
+                    });
+                }
+            }
 
-            if last_poll.elapsed() >= Duration::from_millis(220) {
-                let _ = writer_box.write_all(b"?");
-                let _ = writer_box.flush();
+            if last_poll.elapsed() >= Duration::from_millis(200) {
+                if writer_box
+                    .write_all(b"?")
+                    .and_then(|_| writer_box.flush())
+                    .is_err()
+                {
+                    shutdown("Write to controller failed — connection lost!".into());
+                    return;
+                }
                 last_poll = std::time::Instant::now();
             }
 
-            // Read raw bytes into persistent buffer — partial lines survive 60ms timeouts intact!
             match reader_box.read(&mut chunk) {
                 Ok(0) => {
-                    rt_handle.block_on(async {
-                        let mut st = worker_state.status.write().await;
-                        st.connected = false;
-                        st.state = "Alarm".into();
-                        st.last_message = "Controller disconnected unexpectedly!".into();
-                        let _ = worker_state.tx.send(st.clone());
-                    });
+                    shutdown(
+                        "Controller disconnected unexpectedly! Reconnect before sending commands."
+                            .into(),
+                    );
                     return;
                 }
                 Ok(n) => {
@@ -627,7 +798,20 @@ async fn connect_machine(
                         let line_str = String::from_utf8_lossy(&raw_line);
                         let trimmed = line_str.trim();
                         if trimmed == "ok" {
-                            awaiting_ok = false;
+                            pending.pop_front();
+                        } else if trimmed.starts_with("[MSG:Reset to continue]") {
+                            critical_alarm = true;
+                        } else if trimmed.starts_with("Grbl ") {
+                            // Controller (re)started: anything in flight was flushed.
+                            pending.clear();
+                            if unlock_after_banner {
+                                unlock_after_banner = false;
+                                if send_line(&mut writer_box, "$X").is_err() {
+                                    shutdown("Write to controller failed — connection lost!".into());
+                                    return;
+                                }
+                                pending.push_back(Pending::Adhoc("$X".into()));
+                            }
                         } else if trimmed.starts_with('<') && trimmed.ends_with('>') {
                             parse_grbl_status_frame(&rt_handle, &worker_state, trimmed);
                         } else if trimmed.starts_with("[PRB:") {
@@ -637,9 +821,60 @@ async fn connect_machine(
                                 st.last_message = format!("Probe contact confirmed: {}", msg);
                                 let _ = worker_state.tx.send(st.clone());
                             });
-                        } else if trimmed.starts_with("error:") || trimmed.starts_with("ALARM:") {
-                            awaiting_ok = false;
+                        } else if trimmed.starts_with("error:") {
+                            let msg = trimmed.to_string();
+                            match pending.pop_front() {
+                                Some(Pending::Adhoc(cmd)) => {
+                                    // A rejected jog/zero/etc. is reported but does NOT abort a running job.
+                                    rt_handle.block_on(async {
+                                        let mut st = worker_state.status.write().await;
+                                        st.last_message = format!("Controller rejected `{}`: {}", cmd, msg);
+                                        let _ = worker_state.tx.send(st.clone());
+                                    });
+                                }
+                                Some(Pending::Job { block, .. }) => {
+                                    // Blocks after the rejected one may already sit in GRBL's buffer and would run
+                                    // from a wrong position: stop sending AND feed-hold so nothing moves unexpectedly.
+                                    let buffered = pending.iter().filter(|p| matches!(p, Pending::Job { .. })).count();
+                                    let held = buffered > 0
+                                        && writer_box.write_all(b"!").and_then(|_| writer_box.flush()).is_ok();
+                                    job_queue.clear();
+                                    job_idx = 0;
+                                    worker_state.job_draining.store(false, Ordering::SeqCst);
+                    worker_state.job_active.store(false, Ordering::SeqCst);
+                                    rt_handle.block_on(async {
+                                        let mut st = worker_state.status.write().await;
+                                        st.last_message = if held {
+                                            format!(
+                                                "Controller rejected block {}: {} — streaming stopped and FEED HOLD applied ({} later block(s) were already buffered). Resume runs them; E-Stop discards them.",
+                                                block, msg, buffered
+                                            )
+                                        } else {
+                                            format!("Controller rejected block {}: {} — streaming stopped.", block, msg)
+                                        };
+                                        let _ = worker_state.tx.send(st.clone());
+                                    });
+                                }
+                                _ => {
+                                    // A rejected sequence line (probe/trace): stop the sequence; later steps depend on it.
+                                    job_queue.clear();
+                                    job_idx = 0;
+                                    worker_state.job_draining.store(false, Ordering::SeqCst);
+                    worker_state.job_active.store(false, Ordering::SeqCst);
+                                    rt_handle.block_on(async {
+                                        let mut st = worker_state.status.write().await;
+                                        st.last_message = format!("Controller rejected a command: {} — sequence stopped.", msg);
+                                        let _ = worker_state.tx.send(st.clone());
+                                    });
+                                }
+                            }
+                        } else if trimmed.starts_with("ALARM:") {
+                            // Alarms reset GRBL: its buffers are flushed and pending lines will never be answered.
+                            pending.clear();
                             job_queue.clear();
+                            job_idx = 0;
+                            worker_state.job_draining.store(false, Ordering::SeqCst);
+                            worker_state.job_active.store(false, Ordering::SeqCst);
                             let msg = trimmed.to_string();
                             rt_handle.block_on(async {
                                 let mut st = worker_state.status.write().await;
@@ -653,14 +888,11 @@ async fn connect_machine(
                 Err(ref e)
                     if e.kind() == std::io::ErrorKind::TimedOut
                         || e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {
-                    rt_handle.block_on(async {
-                        let mut st = worker_state.status.write().await;
-                        st.connected = false;
-                        st.state = "Alarm".into();
-                        st.last_message = "Serial read error — check USB cable!".into();
-                        let _ = worker_state.tx.send(st.clone());
-                    });
+                Err(e) => {
+                    shutdown(format!(
+                        "Read from controller failed ({}) — check the USB cable!",
+                        e
+                    ));
                     return;
                 }
             }
@@ -668,6 +900,45 @@ async fn connect_machine(
     });
 
     Ok(Json(state.status.read().await.clone()))
+}
+
+/// Real-time byte sequence moving an override from `cur` to `target` (clamped 10–200%).
+/// `codes` = [reset, +10, -10, +1, -1].
+fn override_bytes(cur: u32, target: u32, codes: [u8; 5]) -> Vec<u8> {
+    let target = target.clamp(10, 200) as i32;
+    if target == 100 {
+        return vec![codes[0]];
+    }
+    let mut out = Vec::new();
+    let mut cur = cur as i32;
+    while (target - cur).abs() >= 10 {
+        if target > cur {
+            out.push(codes[1]);
+            cur += 10;
+        } else {
+            out.push(codes[2]);
+            cur -= 10;
+        }
+    }
+    while cur != target {
+        if target > cur {
+            out.push(codes[3]);
+            cur += 1;
+        } else {
+            out.push(codes[4]);
+            cur -= 1;
+        }
+    }
+    out
+}
+
+/// Writes one G-code line as a single write (so it goes out as one TCP segment / serial burst).
+fn send_line(w: &mut Box<dyn Write + Send>, line: &str) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(line.len() + 1);
+    buf.extend_from_slice(line.as_bytes());
+    buf.push(b'\n');
+    w.write_all(&buf)?;
+    w.flush()
 }
 
 /// Parses real GRBL 1.1 status frames, including `MPos`, `WPos`, `WCO` (Work Coordinate Offset),
@@ -716,6 +987,10 @@ fn parse_grbl_status_frame(rt: &tokio::runtime::Handle, state: &Arc<AppState>, f
 
     rt.block_on(async {
         let mut st = state.status.write().await;
+        // Job is only finished once GRBL has executed its buffered moves and reports Idle.
+        if st_name == "Idle" && state.job_draining.swap(false, Ordering::SeqCst) && !state.draining_quiet.swap(false, Ordering::SeqCst) {
+            st.last_message = "Hardware job completed cleanly.".into();
+        }
         st.state = st_name;
         if let Some(offset) = wco {
             st.wcs_offset = offset;
@@ -762,20 +1037,65 @@ async fn machine_command(
 ) -> Result<Json<MachineStatus>, (StatusCode, String)> {
     require_auth(&headers, &state)?;
 
-    if let Some(serial_tx) = state.serial_tx.lock().await.as_ref() {
+    let hw_tx = state.serial_tx.lock().await.clone();
+    if hw_tx.is_none() && state.status.read().await.mode == "serial" {
+        // We were on real hardware and the link dropped: never pretend a command (least of all E-stop) was sent.
+        let what = if matches!(cmd.action.as_str(), "estop" | "hold") {
+            "E-STOP/FEED HOLD WAS NOT SENT — use the machine's physical E-stop"
+        } else {
+            "command not sent"
+        };
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Controller disconnected — {}. Reconnect the port first.",
+                what
+            ),
+        ));
+    }
+    if let Some(serial_tx) = hw_tx {
+        let send = |msg: SerialWorkerMsg| -> Result<(), (StatusCode, String)> {
+            serial_tx.send(msg).map_err(|_| {
+                // The worker is gone: nothing is running, so never leave the job flag stuck on.
+                state.job_active.store(false, Ordering::SeqCst);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Controller link closed — command not sent. Reconnect the port first.".to_string(),
+                )
+            })
+        };
+        // Motion/zeroing commands are refused while a job is running or paused, so a stray click can't
+        // inject moves into (or corrupt the work offsets of) a job in progress.
+        let cur_state = state.status.read().await.state.clone();
+        let busy = matches!(cur_state.as_str(), "Run" | "Hold" | "Door")
+            || state.job_draining.load(Ordering::SeqCst)
+            || state.job_active.load(Ordering::SeqCst);
+        // While jogging, more jogs are fine, but zeroing/probing/homing/tracing would act on a moving machine.
+        let jogging = cur_state == "Jog";
+        if (busy && matches!(cmd.action.as_str(), "jog" | "home" | "zero" | "probe_z" | "trace"))
+            || (jogging && matches!(cmd.action.as_str(), "home" | "zero" | "probe_z" | "trace"))
+        {
+            let why = if matches!(cur_state.as_str(), "Run" | "Hold" | "Door" | "Jog") {
+                format!("the machine is in {}", cur_state)
+            } else {
+                "a job, probe or trace is still running".to_string()
+            };
+            return Err((
+                StatusCode::CONFLICT,
+                format!("Cannot {} while {} — wait for it to finish or stop it.", cmd.action, why),
+            ));
+        }
         match cmd.action.as_str() {
             "jog" => {
                 let dx = cmd.dx.unwrap_or(0.0);
                 let dy = cmd.dy.unwrap_or(0.0);
                 let dz = cmd.dz.unwrap_or(0.0);
-                let _ = serial_tx.send(SerialWorkerMsg::SendLine(format!(
+                send(SerialWorkerMsg::SendLine(format!(
                     "$J=G91 G21 X{:.3} Y{:.3} Z{:.3} F1500",
                     dx, dy, dz
-                )));
+                )))?;
             }
-            "home" => {
-                let _ = serial_tx.send(SerialWorkerMsg::SendLine("$H".into()));
-            }
+            "home" => send(SerialWorkerMsg::SendLine("$H".into()))?,
             "zero" => {
                 let line = match cmd.axis.as_deref().unwrap_or("all") {
                     "x" => "G10 L20 P1 X0",
@@ -783,20 +1103,19 @@ async fn machine_command(
                     "z" => "G10 L20 P1 Z0",
                     _ => "G10 L20 P1 X0 Y0 Z0",
                 };
-                let _ = serial_tx.send(SerialWorkerMsg::SendLine(line.into()));
+                send(SerialWorkerMsg::SendLine(line.into()))?;
             }
             "probe_z" => {
-                // SAFE REAL-HARDWARE Z-PROBE SEQUENCE WITH TOUCH-PLATE THICKNESS:
-                // 1) Relative G91 probe down up to 25mm at slow 100mm/min
-                // 2) Set WCS Z=<plate_mm> at contact point (G10 L20 P1 Z{plate})
-                // 3) Retract cleanly +5mm in G91, then restore G90 absolute mode!
+                // 1) relative probe down ≤25mm at 100mm/min, 2) Z = plate thickness at contact,
+                // 3) retract +5mm, 4) restore absolute mode. Any ALARM aborts the remaining steps.
                 let plate = cmd.probe_plate_mm.unwrap_or(0.0).clamp(0.0, 50.0);
-                let _ = serial_tx.send(SerialWorkerMsg::SendSequence(vec![
+                state.job_active.store(true, Ordering::SeqCst);
+                send(SerialWorkerMsg::SendSequence(vec![
                     "G91 G21 G38.2 Z-25 F100".into(),
                     format!("G10 L20 P1 Z{:.3}", plate),
                     "G91 G0 Z5".into(),
                     "G90".into(),
-                ]));
+                ]))?;
                 let mut st = state.status.write().await;
                 st.last_message = format!(
                     "Z Touch Probe started (plate {:.2}mm: G91 G38.2 → G10 L20 Z{:.2} → Retract +5mm)...",
@@ -811,14 +1130,15 @@ async fn machine_command(
                 let sz = cmd.safe_z_mm.unwrap_or(14.0).clamp(2.0, 100.0);
                 let origin = cmd.stock_origin.as_deref().unwrap_or("top_front_left");
                 let (x0, y0, x1, y1, z_safe) = trace_bounds_for_origin(w, h, thickness, sz, origin);
-                let _ = serial_tx.send(SerialWorkerMsg::SendSequence(vec![
+                state.job_active.store(true, Ordering::SeqCst);
+                send(SerialWorkerMsg::SendSequence(vec![
                     format!("G90 G21 G0 Z{:.3}", z_safe),
                     format!("G0 X{:.3} Y{:.3}", x0, y0),
                     format!("G0 X{:.3} Y{:.3}", x1, y0),
                     format!("G0 X{:.3} Y{:.3}", x1, y1),
                     format!("G0 X{:.3} Y{:.3}", x0, y1),
                     format!("G0 X{:.3} Y{:.3}", x0, y0),
-                ]));
+                ]))?;
                 let mut st = state.status.write().await;
                 st.last_message = format!(
                     "Dry-Run Perimeter Trace ({:.0}×{:.0}mm, {} at Z={:.1}mm) sent.",
@@ -827,67 +1147,56 @@ async fn machine_command(
                 let _ = state.tx.send(st.clone());
             }
             "override" => {
-                // Emit authentic GRBL 1.1 real-time override bytes (0x90..0x9D)!
-                let cur_f = state.status.read().await.feed_override_pct;
-                let cur_s = state.status.read().await.spindle_override_pct;
+                // GRBL 1.1 real-time overrides: 0x90 reset, ±10% coarse, ±1% fine (feed 0x90–0x94, spindle 0x99–0x9D).
+                let (cur_f, cur_s) = {
+                    let st = state.status.read().await;
+                    (st.feed_override_pct, st.spindle_override_pct)
+                };
                 if let Some(target_f) = cmd.feed_override_pct {
-                    let tf = target_f.clamp(10, 200);
-                    if tf == 100 {
-                        let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(0x90));
-                    } else {
-                        let diff = tf as i32 - cur_f as i32;
-                        let step10 = diff.abs() / 10;
-                        let byte10 = if diff > 0 { 0x91 } else { 0x92 };
-                        for _ in 0..step10 {
-                            let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(byte10));
-                        }
+                    for b in override_bytes(cur_f, target_f, [0x90, 0x91, 0x92, 0x93, 0x94]) {
+                        send(SerialWorkerMsg::RealtimeByte(b))?;
                     }
                 }
                 if let Some(target_s) = cmd.spindle_override_pct {
-                    let ts = target_s.clamp(10, 200);
-                    if ts == 100 {
-                        let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(0x99));
-                    } else {
-                        let diff = ts as i32 - cur_s as i32;
-                        let step10 = diff.abs() / 10;
-                        let byte10 = if diff > 0 { 0x9A } else { 0x9B };
-                        for _ in 0..step10 {
-                            let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(byte10));
-                        }
+                    for b in override_bytes(cur_s, target_s, [0x99, 0x9A, 0x9B, 0x9C, 0x9D]) {
+                        send(SerialWorkerMsg::RealtimeByte(b))?;
                     }
                 }
             }
             "hold" => {
-                let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(b'!'));
+                send(SerialWorkerMsg::RealtimeByte(b'!'))?;
                 let mut st = state.status.write().await;
-                st.state = "Hold".into();
                 st.last_message = "Feed Hold (!) sent to controller.".into();
                 let _ = state.tx.send(st.clone());
             }
             "resume" => {
-                let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(b'~'));
+                send(SerialWorkerMsg::RealtimeByte(b'~'))?;
                 let mut st = state.status.write().await;
-                st.state = "Run".into();
                 st.last_message = "Cycle Resume (~) sent to controller.".into();
                 let _ = state.tx.send(st.clone());
             }
             "estop" => {
-                let _ = serial_tx.send(SerialWorkerMsg::RealtimeByte(0x18));
+                send(SerialWorkerMsg::RealtimeByte(0x18))?;
                 let mut st = state.status.write().await;
                 st.state = "Alarm".into();
                 st.spindle_rpm = 0;
-                st.last_message = "EMERGENCY STOP (0x18) sent — click Clear Alarm ($X) to unlock.".into();
+                st.last_message =
+                    "EMERGENCY STOP (0x18 soft reset) sent — click Clear Alarm ($X) to unlock."
+                        .into();
                 let _ = state.tx.send(st.clone());
             }
             "reset" => {
-                let _ = serial_tx.send(SerialWorkerMsg::SendLine("$X".into()));
+                send(SerialWorkerMsg::Unlock)?;
                 let mut st = state.status.write().await;
-                st.state = "Idle".into();
-                st.spindle_rpm = 0;
-                st.last_message = "Controller alarm unlocked ($X) — Ready.".into();
+                st.last_message = "Unlock ($X) sent to controller.".into();
                 let _ = state.tx.send(st.clone());
             }
-            _ => {}
+            other => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown action '{}'", other),
+                ));
+            }
         }
         return Ok(Json(state.status.read().await.clone()));
     }
@@ -996,6 +1305,32 @@ async fn machine_command(
     Ok(Json(snapshot))
 }
 
+/// Runs the independent checker on a job package and remembers the result for the Start gate.
+async fn verify_job(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(job): Json<cnc_verify::VerifyJob>,
+) -> Result<Json<cnc_verify::VerifyReport>, (StatusCode, String)> {
+    require_auth(&headers, &state)?;
+    cnc_verify::validate(&job).map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid verify job: {}", e)))?;
+    // One check at a time: each can use up to ~1 GB at the cell cap.
+    let _permit = state.verify_slot.lock().await;
+    let report = tokio::task::spawn_blocking(move || cnc_verify::verify(&job))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("checker crashed: {}", e)))?;
+    tracing::info!("verify {}: {}", &report.gcode_sha256[..12], report.summary);
+    let mut v = state.verified.write().await;
+    if v.len() > 200 {
+        v.clear(); // bounded memory; re-checking is cheap compared to a mistake
+    }
+    v.retain(|_, e| e.at.elapsed() < VERIFY_VALID_FOR);
+    v.insert(
+        report.gcode_sha256.clone(),
+        VerifiedEntry { passed: report.passed, summary: report.summary.clone(), at: std::time::Instant::now() },
+    );
+    Ok(Json(report))
+}
+
 async fn start_stream(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
@@ -1010,14 +1345,77 @@ async fn start_stream(
         .filter(|l| !l.is_empty() && !l.starts_with('(') && !l.starts_with('%'))
         .collect();
     let total = lines.len();
+    if total == 0 {
+        return Err((StatusCode::BAD_REQUEST, "The file has no G-code lines (only comments or blank) — nothing to run.".into()));
+    }
 
-    if let Some(serial_tx) = state.serial_tx.lock().await.as_ref() {
-        let _ = serial_tx.send(SerialWorkerMsg::StreamJob(lines));
+    let hw_tx = state.serial_tx.lock().await.clone();
+    if hw_tx.is_none() && state.status.read().await.mode == "serial" {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Controller disconnected — job not started. Reconnect the port first.".into(),
+        ));
+    }
+    if let Some(serial_tx) = hw_tx {
+        // Start gate: only G-code the independent checker passed reaches a controller, byte for byte.
+        let hash = cnc_verify::sha256_hex(&req.gcode);
+        // Single use and time-limited: a pass can't be replayed after clamps, stock or tools changed.
+        let entry = state
+            .verified
+            .write()
+            .await
+            .remove(&hash)
+            .filter(|e| e.at.elapsed() < VERIFY_VALID_FOR);
+        let overridden = req.override_unverified.as_deref() == Some(OVERRIDE_PHRASE);
+        match (&entry, overridden) {
+            (Some(e), _) if e.passed => {}
+            (_, true) => {
+                tracing::warn!(
+                    "UNVERIFIED job streamed by typed override: sha256 {} ({})",
+                    hash,
+                    entry.as_ref().map(|e| e.summary.as_str()).unwrap_or("never checked")
+                );
+            }
+            (Some(e), false) => {
+                return Err((
+                    StatusCode::PRECONDITION_REQUIRED,
+                    format!("Checker did not pass this file — job not started. {}", e.summary),
+                ));
+            }
+            (None, false) => {
+                return Err((
+                    StatusCode::PRECONDITION_REQUIRED,
+                    "This exact G-code has not been checked — run it through /api/verify first. Job not started.".into(),
+                ));
+            }
+        }
+        let cur_state = state.status.read().await.state.clone();
+        if cur_state != "Idle"
+            || state.job_draining.load(Ordering::SeqCst)
+            || state.job_active.load(Ordering::SeqCst)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("Machine is {} (or a job is still running) — job not started.", cur_state),
+            ));
+        }
+        state.job_active.store(true, Ordering::SeqCst);
+        if serial_tx.send(SerialWorkerMsg::StreamJob(lines)).is_err() {
+            state.job_active.store(false, Ordering::SeqCst);
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Controller link closed — job not started. Reconnect the port first.".to_string(),
+            ));
+        }
         let mut st = state.status.write().await;
         st.state = "Run".into();
         st.line_current = 0;
         st.line_total = total;
-        st.last_message = format!("Streaming {} blocks over live GRBL bridge...", total);
+        st.last_message = if entry.as_ref().is_some_and(|e| e.passed) {
+            format!("Streaming {} checker-verified blocks over live GRBL bridge...", total)
+        } else {
+            format!("Streaming {} UNVERIFIED blocks (typed override) — keep a hand on the E-stop.", total)
+        };
         let snap = st.clone();
         let _ = state.tx.send(snap.clone());
         return Ok(Json(snap));
@@ -1059,24 +1457,24 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         let _ = socket.send(Message::Text(json)).await;
     }
     loop {
-        match rx.recv().await {
-            Ok(update) => {
-                if let Ok(json) = serde_json::to_string(&update) {
-                    if socket.send(Message::Text(json)).await.is_err() {
-                        break;
-                    }
-                }
-            }
+        // Also poll the socket: that answers client pings (keepalive) and notices closed clients promptly.
+        let update = tokio::select! {
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => continue,
+            },
+            update = rx.recv() => update,
+        };
+        let snapshot = match update {
+            Ok(update) => update,
             // Do NOT kill the live status WebSocket if the client temporarily lags behind high-rate blocks!
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let latest = state.status.read().await.clone();
-                if let Ok(json) = serde_json::to_string(&latest) {
-                    if socket.send(Message::Text(json)).await.is_err() {
-                        break;
-                    }
-                }
-            }
+            Err(broadcast::error::RecvError::Lagged(_)) => state.status.read().await.clone(),
             Err(broadcast::error::RecvError::Closed) => break,
+        };
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            if socket.send(Message::Text(json)).await.is_err() {
+                break;
+            }
         }
     }
 }

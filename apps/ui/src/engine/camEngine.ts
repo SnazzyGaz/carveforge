@@ -1,3 +1,4 @@
+import { buildSvgOperation } from './svgToolpaths';
 import {
   POST_DIALECT_LABELS,
   type ClampZone,
@@ -177,6 +178,34 @@ function sampleHfConservative(hf: Heightfield, xMm: number, yMm: number): number
   return Math.max(a, b, c, d);
 }
 
+/**
+ * Adaptive drop-cutter refinement (as in OpenCAMLib's adaptive path drop-cutter): pushes a cut from (x0,y0,z0) to
+ * (x1,y1,z1), inserting points until the straight move's midpoint is within `tol` of the safe height `safeZ(x, y)`.
+ * Without this, a straight move between two safe samples can dip below a convex surface or clip a wall corner.
+ */
+function pushRefinedCut(
+  moves: ToolpathMove[],
+  x0: number, y0: number, z0: number,
+  x1: number, y1: number, z1: number,
+  safeZ: (x: number, y: number) => number,
+  feed: number,
+  tol = 0.005,
+  depth = 0,
+): void {
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+  const zm = safeZ(mx, my);
+  // Probe the quarter points as well: a narrow ridge at t = 0.25 must not hide behind a safe midpoint.
+  const below = [0.25, 0.5, 0.75].some(
+    (t) => z0 + (z1 - z0) * t < safeZ(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t) - tol,
+  );
+  if (depth < 12 && Math.hypot(x1 - x0, y1 - y0) > 0.01 && below) {
+    pushRefinedCut(moves, x0, y0, z0, mx, my, zm, safeZ, feed, tol, depth + 1);
+    pushRefinedCut(moves, mx, my, zm, x1, y1, z1, safeZ, feed, tol, depth + 1);
+    return;
+  }
+  moves.push({ kind: 'cut', x: x1, y: y1, z: z1, feed_mm_min: feed });
+}
+
 function buildKernel(tool: Tool, dxMm: number, dyMm: number, conservative = false): Array<[number, number, number]> {
   const rMax = tool.diameter_mm * 0.5;
   // Never artificially cap cutter radius — large bits on small boards must keep their full physical geometry!
@@ -318,6 +347,25 @@ function rdpMark(pts: ToolpathMove[], start: number, end: number, tolMm: number,
       splitIdx = i;
     }
   }
+  // One-sided: a chord that passes BELOW a dropped point would cut into the design, so that is held to 0.002 mm
+  // (the chord may still pass up to tolMm above points, which only leaves a hair of material).
+  let worstUnder = 0;
+  let underIdx = start;
+  const lenXY = Math.hypot(b.x - a.x, b.y - a.y);
+  if (lenXY > 1e-9) {
+    for (let i = start + 1; i < end; i++) {
+      const t = Math.max(0, Math.min(1, ((pts[i].x - a.x) * (b.x - a.x) + (pts[i].y - a.y) * (b.y - a.y)) / (lenXY * lenXY)));
+      const under = pts[i].z - (a.z + (b.z - a.z) * t);
+      if (under > worstUnder) {
+        worstUnder = under;
+        underIdx = i;
+      }
+    }
+  }
+  if (worstUnder > 0.002) {
+    maxDist = Infinity;
+    splitIdx = underIdx;
+  }
   if (maxDist > tolMm) {
     keep[splitIdx] = 1;
     rdpMark(pts, start, splitIdx, tolMm, keep);
@@ -436,150 +484,39 @@ export interface CamPipelineConfig {
   fullResProduction?: boolean;
 }
 
-/**
- * Hole-aware 2D polyline offset with exact miter-clamped/bevel corners.
- * Uses the SVG interior `mask` (1 = solid shape, 0 = outside / inner hole) to orient outward normals so
- * inner holes in letters like O, A, B, R offset INTO the hole rather than gouging into the letter,
- * and prevents sharp 90° corners from being clipped inward!
- */
-export function offsetPolylineMm(
-  pts: Array<[number, number]>,
-  offsetMm: number,
-  closed: boolean,
-  maskCtx?: {
-    mask: Uint8Array;
-    mw: number;
-    mh: number;
-    m: number;
-    iw: number;
-    ih: number;
-    pxSizeMm: number;
-  },
-): Array<[number, number]> {
-  if (Math.abs(offsetMm) < 1e-4 || pts.length < 3) return pts;
-
-  // Strip duplicate closing point during offset calculation so prev/next tangents at vertex 0 are exact
-  const hasDupClose =
-    closed &&
-    pts.length > 3 &&
-    Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) < 1e-4;
-  const work = hasDupClose ? pts.slice(0, -1) : pts;
-  const n = work.length;
-  if (n < 3) return pts;
-
-  // Determine signed area fallback (CCW => right-hand normal (+dy, -dx) points outward)
-  let area2 = 0;
-  for (let i = 0; i < n; i++) {
-    const a = work[i];
-    const b = work[(i + 1) % n];
-    area2 += a[0] * b[1] - b[0] * a[1];
-  }
-  let sign = area2 >= 0 ? 1 : -1;
-
-  // Hole-aware orientation via SVG mask voting: outward normal must point toward `mask === 0` (outside shape OR inside hole)
-  if (maskCtx && closed) {
-    const { mask, mw, mh, m, iw, ih, pxSizeMm } = maskCtx;
-    const sampleMask = (bx: number, by: number): number => {
-      const mx = Math.round(((bx - m) / Math.max(1e-6, iw)) * (mw - 1));
-      const my = Math.round(((by - m) / Math.max(1e-6, ih)) * (mh - 1));
-      if (mx < 0 || mx >= mw || my < 0 || my >= mh) return 0;
-      return mask[my * mw + mx] > 0 ? 1 : 0;
-    };
-    const stride = Math.max(1, Math.floor(n / 24));
-    const probeDist = Math.max(0.5, pxSizeMm * 1.5);
-    let posOutsideVotes = 0;
-    let negOutsideVotes = 0;
-    for (let i = 0; i < n; i += stride) {
-      const a = work[i];
-      const b = work[(i + 1) % n];
-      const dx = b[0] - a[0];
-      const dy = b[1] - a[1];
-      const len = Math.hypot(dx, dy);
-      if (len < 1e-4) continue;
-      const mx = (a[0] + b[0]) * 0.5;
-      const my = (a[1] + b[1]) * 0.5;
-      const rx = dy / len;
-      const ry = -dx / len;
-      const mPos = sampleMask(mx + rx * probeDist, my + ry * probeDist);
-      const mNeg = sampleMask(mx - rx * probeDist, my - ry * probeDist);
-      if (mPos === 0 && mNeg === 1) posOutsideVotes++;
-      else if (mNeg === 0 && mPos === 1) negOutsideVotes++;
-    }
-    if (posOutsideVotes !== negOutsideVotes) {
-      sign = posOutsideVotes > negOutsideVotes ? 1 : -1;
-    }
-  }
-
-  const out: Array<[number, number]> = [];
-  const offSign = offsetMm >= 0 ? 1 : -1;
-  const radius = Math.abs(offsetMm);
-  const concaveMiterLimit = 2.5;
-
-  for (let i = 0; i < n; i++) {
-    const prev = work[(i - 1 + n) % n];
-    const curr = work[i];
-    const next = work[(i + 1) % n];
-    const dx1 = curr[0] - prev[0];
-    const dy1 = curr[1] - prev[1];
-    const l1 = Math.hypot(dx1, dy1) || 1;
-    const dx2 = next[0] - curr[0];
-    const dy2 = next[1] - curr[1];
-    const l2 = Math.hypot(dx2, dy2) || 1;
-
-    const n1x = (dy1 / l1) * sign;
-    const n1y = (-dx1 / l1) * sign;
-    const n2x = (dy2 / l2) * sign;
-    const n2y = (-dx2 / l2) * sign;
-
-    if (!closed && i === 0) {
-      out.push([curr[0] + n2x * offsetMm, curr[1] + n2y * offsetMm]);
-      continue;
-    }
-    if (!closed && i === n - 1) {
-      out.push([curr[0] + n1x * offsetMm, curr[1] + n1y * offsetMm]);
-      continue;
-    }
-
-    const dot = Math.max(-1, Math.min(1, n1x * n2x + n1y * n2y));
-    const cross = n1x * n2y - n1y * n2x;
-    // Convex (outside) turn: roll around `curr` in a circular arc of radius `|offsetMm|` so sharp tips (stars, A/V/W/M) lose 0mm!
-    const isConvexOuterTurn = cross * sign * offSign > 1e-6 || (dot < -0.999 && offSign > 0);
-    if (isConvexOuterTurn) {
-      const a1 = Math.atan2(n1y * offSign, n1x * offSign);
-      let dTheta = Math.atan2(cross, dot);
-      // Ensure arc sweeps around the outside (matching the turn direction)
-      if (dTheta * sign * offSign < 0) {
-        dTheta += dTheta < 0 ? Math.PI * 2 : -Math.PI * 2;
+/** Lowers the preview surface along the given moves with the tool's real profile (what the cut will look like). */
+function stampMovesOnSurface(surface: Heightfield, moves: ToolpathMove[], tool: Tool): void {
+  const { width: W, height: H, size_x_mm: sx, size_y_mm: sy, data } = surface;
+  const dx = sx / Math.max(1, W - 1), dy = sy / Math.max(1, H - 1);
+  const R = tool.diameter_mm / 2;
+  const ri = Math.ceil(R / dx) + 1, rj = Math.ceil(R / dy) + 1;
+  let prev: ToolpathMove | null = null;
+  for (const mv of moves) {
+    if (prev && (mv.kind === 'cut' || mv.kind === 'plunge') && Math.min(prev.z, mv.z) < 0) {
+      const len = Math.hypot(mv.x - prev.x, mv.y - prev.y);
+      const n = Math.max(1, Math.ceil(len / (Math.min(dx, dy) * 0.5)));
+      for (let k = 0; k <= n; k++) {
+        const t = k / n;
+        const x = prev.x + (mv.x - prev.x) * t, y = prev.y + (mv.y - prev.y) * t, z = prev.z + (mv.z - prev.z) * t;
+        if (z >= 0) continue;
+        const ci = Math.round(x / dx), cj = Math.round(y / dy);
+        for (let j = Math.max(0, cj - rj); j <= Math.min(H - 1, cj + rj); j++)
+          for (let i = Math.max(0, ci - ri); i <= Math.min(W - 1, ci + ri); i++) {
+            const h = toolProfileHeightAtRadius(tool, Math.hypot(i * dx - x, j * dy - y));
+            if (h === null) continue;
+            const idx = j * W + i;
+            if (z + h < data[idx]) data[idx] = z + h;
+          }
       }
-      const arcSegs = Math.max(2, Math.ceil(Math.abs(dTheta) / ((10 * Math.PI) / 180)));
-      for (let s = 0; s <= arcSegs; s++) {
-        const ang = a1 + (dTheta * s) / arcSegs;
-        out.push([curr[0] + Math.cos(ang) * radius, curr[1] + Math.sin(ang) * radius]);
-      }
-      continue;
     }
-
-    // Concave (inside) turn or straight edge: exact miter intersection of offset lines
-    const bx = n1x + n2x;
-    const by = n1y + n2y;
-    const bl = Math.hypot(bx, by);
-    if (bl < 1e-5) {
-      out.push([curr[0] + n1x * offsetMm, curr[1] + n1y * offsetMm]);
-      continue;
-    }
-    const cosHalf = Math.sqrt(Math.max(1e-6, (1 + dot) * 0.5));
-    const miterScale = Math.min(concaveMiterLimit, 1 / cosHalf);
-    const dist = offsetMm * miterScale;
-    out.push([curr[0] + (bx / bl) * dist, curr[1] + (by / bl) * dist]);
+    prev = mv;
   }
-
-  if (closed && out.length > 0) {
-    out.push([out[0][0], out[0][1]]);
-  }
-  return out;
 }
 
-/** Generates a direct 2.5D SVG Toolpath (Profile, Pocket, or True Variable-Depth V-Carve) and carves it into `surface`. */
+/**
+ * Direct 2D SVG carving (profile / pocket / V-carve). Geometry lives in svgToolpaths.ts (Clipper offsets, Voronoi
+ * medial axis); this wrapper maps the design onto the board, stamps the preview and reports geometry warnings.
+ */
 function runDirectSvgCarve(
   svgDoc: SvgVectorDocument,
   cfg: SvgCarveConfig,
@@ -587,320 +524,36 @@ function runDirectSvgCarve(
   feeds: FeedRecommendation,
   stock: Stock,
   surface: Heightfield,
-): Toolpath {
+): { toolpath: Toolpath; warnings: string[] } {
   const m = Math.max(0, Math.min(cfg.marginMm, Math.min(stock.width_mm, stock.height_mm) * 0.35));
   const iw = Math.max(10, stock.width_mm - m * 2);
   const ih = Math.max(10, stock.height_mm - m * 2);
   const depth = Math.max(0.5, Math.min(cfg.cutDepthMm, stock.thickness_mm));
   const stepdown = Math.max(0.6, feeds.stepdown_mm);
-  const moves: ToolpathMove[] = [];
-
   const toBoard = (nx: number, ny: number): [number, number] => [m + nx * iw, m + ny * ih];
+  const pxSizeMm = Math.max(iw / Math.max(1, svgDoc.maskWidth - 1), ih / Math.max(1, svgDoc.maskHeight - 1));
 
-  const { mask, edt, maskWidth: mw, maskHeight: mh } = svgDoc;
-  const pxSizeMm = Math.max(iw / Math.max(1, mw - 1), ih / Math.max(1, mh - 1));
-
-  if (cfg.mode === 'profile_on' || cfg.mode === 'profile_outside' || cfg.mode === 'profile_inside') {
-    const offsetMm =
-      cfg.mode === 'profile_outside'
-        ? tool.diameter_mm * 0.5
-        : cfg.mode === 'profile_inside'
-          ? -tool.diameter_mm * 0.5
-          : 0;
-    const levels = Math.max(1, Math.ceil(depth / stepdown));
-    const tabZ = -depth + Math.min(2.5, depth * 0.3);
-
-    for (const poly of svgDoc.polylines) {
-      const boardPts = poly.points.map(([nx, ny]) => toBoard(nx, ny));
-      const pathPts = offsetPolylineMm(boardPts, offsetMm, poly.closed, {
-        mask,
-        mw,
-        mh,
-        m,
-        iw,
-        ih,
-        pxSizeMm,
-      });
-      if (pathPts.length < 2) continue;
-
-      for (let lvl = 1; lvl <= levels; lvl++) {
-        const z = Math.max(-depth, -lvl * stepdown);
-        const addTabs = cfg.tabsEnabled && lvl === levels && poly.closed && pathPts.length > 24;
-        const [sx, sy] = pathPts[0];
-        if (lvl === 1) {
-          moves.push({ kind: 'rapid', x: sx, y: sy, z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-        }
-        moves.push({ kind: 'plunge', x: sx, y: sy, z, feed_mm_min: feeds.plunge_mm_min });
-
-        for (let i = 1; i < pathPts.length; i++) {
-          const [px, py] = pathPts[i];
-          const isTab =
-            addTabs &&
-            (Math.abs(i - Math.floor(pathPts.length * 0.25)) <= 1 ||
-              Math.abs(i - Math.floor(pathPts.length * 0.75)) <= 1);
-          moves.push({
-            kind: 'cut',
-            x: px,
-            y: py,
-            z: isTab ? tabZ : z,
-            feed_mm_min: feeds.feed_mm_min,
-          });
-        }
-      }
-      const [ex, ey] = pathPts[pathPts.length - 1];
-      moves.push({ kind: 'retract', x: ex, y: ey, z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-    }
-
-    // Imprint crisp profile groove onto the 3D preview surface
-    const r = Math.max(0.6, tool.diameter_mm * 0.5);
-    const dxS = surface.size_x_mm / Math.max(1, surface.width - 1);
-    const dyS = surface.size_y_mm / Math.max(1, surface.height - 1);
-    const rx = Math.max(1, Math.ceil(r / dxS));
-    const ry = Math.max(1, Math.ceil(r / dyS));
-    for (const mv of moves) {
-      if (mv.kind !== 'cut' && mv.kind !== 'plunge') continue;
-      const gx = Math.round((mv.x / surface.size_x_mm) * (surface.width - 1));
-      const gy = Math.round((mv.y / surface.size_y_mm) * (surface.height - 1));
-      for (let oy = -ry; oy <= ry; oy++) {
-        const yy = gy + oy;
-        if (yy < 0 || yy >= surface.height) continue;
-        for (let ox = -rx; ox <= rx; ox++) {
-          const xx = gx + ox;
-          if (xx < 0 || xx >= surface.width) continue;
-          if (Math.hypot(ox * dxS, oy * dyS) <= r * 1.05) {
-            const idx = yy * surface.width + xx;
-            if (mv.z < surface.data[idx]) surface.data[idx] = mv.z;
-          }
-        }
-      }
-    }
-
-    return finalizeToolpath({
-      id: 'op-svg-profile',
-      name: `SVG ${cfg.mode.replace('profile_', 'Profile ')} (${svgDoc.name})`,
-      operation: '2d_profile',
+  const op = buildSvgOperation(svgDoc, cfg, tool, feeds, stock, toBoard, pxSizeMm, depth, stepdown);
+  stampMovesOnSurface(surface, op.moves, tool);
+  const kind = cfg.mode === 'pocket' ? '2d_pocket' : cfg.mode === 'v_carve' ? '2d_vcarve' : '2d_profile';
+  const label = cfg.mode === 'pocket' ? 'Pocket' : cfg.mode === 'v_carve' ? 'V-Carve' : 'Profile';
+  return {
+    toolpath: finalizeToolpath({
+      id: `op-svg-${cfg.mode}`,
+      name: `SVG ${label} (${svgDoc.name})`,
+      operation: kind,
       tool,
       rpm: feeds.rpm,
-      moves,
+      moves: op.moves,
       estimated_seconds: 0,
       cutting_distance_mm: 0,
       rapid_distance_mm: 0,
       rest_savings_pct: 0,
       bounds_min: [0, 0, 0],
       bounds_max: [0, 0, 0],
-    });
-  }
-
-  if (cfg.mode === 'pocket') {
-    const rMm = tool.diameter_mm * 0.5;
-    const minDistPx = Math.max(0.5, (rMm / pxSizeMm) * 0.85);
-    const stepoverMm = Math.max(0.8, tool.diameter_mm * 0.45);
-    const levels = Math.max(1, Math.ceil(depth / stepdown));
-    const sampleStepMm = Math.max(0.9, tool.diameter_mm * 0.3);
-
-    for (let lvl = 1; lvl <= levels; lvl++) {
-      const z = Math.max(-depth, -lvl * stepdown);
-      let rowIdx = 0;
-      for (let y = m; y <= m + ih; y += stepoverMm, rowIdx++) {
-        const my = Math.min(mh - 1, Math.max(0, Math.round(((y - m) / ih) * (mh - 1))));
-        const rev = rowIdx % 2 === 1;
-        const steps = Math.max(4, Math.ceil(iw / sampleStepMm));
-        let inCut = false;
-        let lastX = m;
-
-        for (let i = 0; i <= steps; i++) {
-          const frac = rev ? 1 - i / steps : i / steps;
-          const x = m + frac * iw;
-          const mx = Math.min(mw - 1, Math.max(0, Math.round(frac * (mw - 1))));
-          const inside = edt[my * mw + mx] >= minDistPx;
-
-          if (inside) {
-            if (!inCut) {
-              moves.push({ kind: 'rapid', x, y, z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-              moves.push({ kind: 'plunge', x, y, z, feed_mm_min: feeds.plunge_mm_min });
-              inCut = true;
-            } else {
-              moves.push({ kind: 'cut', x, y, z, feed_mm_min: feeds.feed_mm_min });
-            }
-            lastX = x;
-          } else if (inCut) {
-            moves.push({ kind: 'retract', x: lastX, y, z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-            inCut = false;
-          }
-        }
-        if (inCut) {
-          moves.push({ kind: 'retract', x: lastX, y, z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-        }
-      }
-    }
-
-    // Imprint crisp pocket floor onto 3D preview surface
-    for (let sy = 0; sy < surface.height; sy++) {
-      const yMm = (sy / Math.max(1, surface.height - 1)) * surface.size_y_mm;
-      if (yMm < m || yMm > m + ih) continue;
-      const my = Math.min(mh - 1, Math.max(0, Math.round(((yMm - m) / ih) * (mh - 1))));
-      for (let sx = 0; sx < surface.width; sx++) {
-        const xMm = (sx / Math.max(1, surface.width - 1)) * surface.size_x_mm;
-        if (xMm < m || xMm > m + iw) continue;
-        const mx = Math.min(mw - 1, Math.max(0, Math.round(((xMm - m) / iw) * (mw - 1))));
-        if (mask[my * mw + mx] > 0) {
-          const idx = sy * surface.width + sx;
-          if (-depth < surface.data[idx]) surface.data[idx] = -depth;
-        }
-      }
-    }
-
-    return finalizeToolpath({
-      id: 'op-svg-pocket',
-      name: `SVG Flat Pocket (${svgDoc.name})`,
-      operation: '2d_pocket',
-      tool,
-      rpm: feeds.rpm,
-      moves,
-      estimated_seconds: 0,
-      cutting_distance_mm: 0,
-      rapid_distance_mm: 0,
-      rest_savings_pct: 0,
-      bounds_min: [0, 0, 0],
-      bounds_max: [0, 0, 0],
-    });
-  }
-
-  // TRUE 2.5D V-CARVE: Requires an actual V-Bit (never silently assume 60° for a flat/ball endmill!)
-  if (tool.kind.kind !== 'v_bit') {
-    return finalizeToolpath({
-      id: 'op-svg-vcarve',
-      name: `SVG V-Carve (${svgDoc.name}) — Requires V-Bit`,
-      operation: '2d_vcarve',
-      tool,
-      rpm: feeds.rpm,
-      moves: [],
-      estimated_seconds: 0,
-      cutting_distance_mm: 0,
-      rapid_distance_mm: 0,
-      rest_savings_pct: 0,
-      bounds_min: [0, 0, 0],
-      bounds_max: [0, 0, 0],
-    });
-  }
-  const halfAngleRad = ((tool.kind.included_angle_deg * 0.5) * Math.PI) / 180;
-  const tanHalf = Math.max(0.15, Math.tan(halfAngleRad));
-
-  // Detect medial-axis ridge pixels on downsampled 256px grid for fast, smooth chained V-carve paths
-  const rw = Math.min(240, mw);
-  const rh = Math.min(240, mh);
-  const ridgeEdt = resampleGrid(edt, mw, mh, rw, rh);
-  const scaleBack = mw / rw;
-  const ridgeMask = new Uint8Array(rw * rh);
-
-  for (let y = 1; y < rh - 1; y++) {
-    for (let x = 1; x < rw - 1; x++) {
-      const i = y * rw + x;
-      const d = ridgeEdt[i];
-      if (d < 1.1) continue;
-      // Local ridge test along any of 4 axes (horizontal, vertical, or either diagonal)
-      const isH = d >= ridgeEdt[i - 1] && d >= ridgeEdt[i + 1] && d > Math.min(ridgeEdt[i - 1], ridgeEdt[i + 1]);
-      const isV = d >= ridgeEdt[i - rw] && d >= ridgeEdt[i + rw] && d > Math.min(ridgeEdt[i - rw], ridgeEdt[i + rw]);
-      const isD1 = d >= ridgeEdt[i - rw - 1] && d >= ridgeEdt[i + rw + 1] && d > Math.min(ridgeEdt[i - rw - 1], ridgeEdt[i + rw + 1]);
-      const isD2 = d >= ridgeEdt[i - rw + 1] && d >= ridgeEdt[i + rw - 1] && d > Math.min(ridgeEdt[i - rw + 1], ridgeEdt[i + rw - 1]);
-      if (isH || isV || isD1 || isD2) {
-        ridgeMask[i] = 1;
-      }
-    }
-  }
-
-  // Trace ridge pixels into continuous variable-Z V-carve chains!
-  const visited = new Uint8Array(rw * rh);
-  const dirs = [
-    [1, 0], [0, 1], [-1, 0], [0, -1],
-    [1, 1], [-1, 1], [-1, -1], [1, -1],
-  ];
-
-  for (let y = 1; y < rh - 1; y++) {
-    for (let x = 1; x < rw - 1; x++) {
-      const start = y * rw + x;
-      if (ridgeMask[start] === 0 || visited[start] === 1) continue;
-      const chain: Array<[number, number, number]> = [];
-      let cx = x;
-      let cy = y;
-      let guard = 0;
-
-      while (guard++ < 1500) {
-        visited[cy * rw + cx] = 1;
-        const distMm = ridgeEdt[cy * rw + cx] * scaleBack * pxSizeMm;
-        const z = -Math.min(depth, distMm / tanHalf);
-        const bx = m + (cx / (rw - 1)) * iw;
-        const by = m + (cy / (rh - 1)) * ih;
-        chain.push([bx, by, z]);
-
-        let moved = false;
-        for (const [dx, dy] of dirs) {
-          const nx = cx + dx;
-          const ny = cy + dy;
-          if (nx > 0 && nx < rw - 1 && ny > 0 && ny < rh - 1) {
-            const ni = ny * rw + nx;
-            if (ridgeMask[ni] === 1 && visited[ni] === 0) {
-              cx = nx;
-              cy = ny;
-              moved = true;
-              break;
-            }
-          }
-        }
-        if (!moved) break;
-      }
-
-      if (chain.length >= 2) {
-        const [sx, sy, sz] = chain[0];
-        moves.push({ kind: 'rapid', x: sx, y: sy, z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-        moves.push({ kind: 'plunge', x: sx, y: sy, z: sz, feed_mm_min: feeds.plunge_mm_min });
-        for (let k = 1; k < chain.length; k++) {
-          moves.push({
-            kind: 'cut',
-            x: chain[k][0],
-            y: chain[k][1],
-            z: chain[k][2],
-            feed_mm_min: feeds.feed_mm_min,
-          });
-        }
-        const last = chain[chain.length - 1];
-        moves.push({ kind: 'retract', x: last[0], y: last[1], z: stock.safe_z_mm, feed_mm_min: feeds.feed_mm_min });
-      }
-    }
-  }
-
-  // Imprint exact chiseled V-carve bevel onto the 3D preview surface!
-  for (let sy = 0; sy < surface.height; sy++) {
-    const yMm = (sy / Math.max(1, surface.height - 1)) * surface.size_y_mm;
-    if (yMm < m || yMm > m + ih) continue;
-    const my = Math.min(mh - 1, Math.max(0, Math.round(((yMm - m) / ih) * (mh - 1))));
-    for (let sx = 0; sx < surface.width; sx++) {
-      const xMm = (sx / Math.max(1, surface.width - 1)) * surface.size_x_mm;
-      if (xMm < m || xMm > m + iw) continue;
-      const mx = Math.min(mw - 1, Math.max(0, Math.round(((xMm - m) / iw) * (mw - 1))));
-      const dPx = edt[my * mw + mx];
-      if (dPx > 0.1) {
-        const z = -Math.min(depth, (dPx * pxSizeMm) / tanHalf);
-        const idx = sy * surface.width + sx;
-        if (z < surface.data[idx]) surface.data[idx] = z;
-      }
-    }
-  }
-
-  return finalizeToolpath({
-    id: 'op-svg-vcarve',
-    name: `SVG V-Carve (${svgDoc.name})`,
-    operation: '2d_vcarve',
-    tool,
-    rpm: feeds.rpm,
-    moves,
-    estimated_seconds: 0,
-    cutting_distance_mm: 0,
-    rapid_distance_mm: 0,
-    rest_savings_pct: 0,
-    bounds_min: [0, 0, 0],
-    bounds_max: [0, 0, 0],
-  });
+    }),
+    warnings: op.warnings,
+  };
 }
 
 export interface CamPipelineResult {
@@ -1093,6 +746,8 @@ export function runCamPipeline(
       const n = Math.max(4, Math.ceil(diag / sampleStep));
       let inCut = false;
       let lastPt: [number, number] = [0, 0];
+      let lastZ = 0;
+      const clSafe = (px: number, py: number) => sampleHfConservative(cl, px, py);
 
       for (let i = 0; i <= n; i++) {
         const frac = i / n;
@@ -1131,9 +786,10 @@ export function runCamPipeline(
           moves.push({ kind: 'plunge', x, y, z, feed_mm_min: cfg.finishPlunge });
           inCut = true;
         } else {
-          moves.push({ kind: 'cut', x, y, z, feed_mm_min: cfg.finishFeed });
+          pushRefinedCut(moves, lastPt[0], lastPt[1], lastZ, x, y, z, clSafe, cfg.finishFeed);
         }
         lastPt = [x, y];
+        lastZ = z;
       }
 
       if (inCut) {
@@ -1249,20 +905,27 @@ export function runCamPipeline(
     );
   }
 
+  const svgWarnings: string[] = [];
   // 4. Optional Direct 2.5D SVG Vector Carving (Profile / Pocket / V-Carve — zero STL!)
   if (cfg.svgDoc && cfg.svgCarve?.enabled && cfg.svgTool && cfg.svgFeeds) {
-    const svgTp = runDirectSvgCarve(
-      cfg.svgDoc,
-      cfg.svgCarve,
-      cfg.svgTool,
-      cfg.svgFeeds,
-      stock,
-      finalSurface,
-    );
-    toolpaths.push(svgTp);
+    const svg = runDirectSvgCarve(cfg.svgDoc, cfg.svgCarve, cfg.svgTool, cfg.svgFeeds, stock, finalSurface);
+    toolpaths.push(svg.toolpath); // kept even when empty so preflight can explain why (e.g. wrong bit)
+    svgWarnings.push(...svg.warnings);
   }
 
   const preflight = runPreflightAudit(toolpaths, stock, machine, clamps);
+  const emptySvg = toolpaths.find((tp) => tp.id.startsWith('op-svg-') && tp.moves.length === 0);
+  if (emptySvg && !preflight.some((c) => c.code === 'VCARVE_WRONG_BIT')) {
+    preflight.push({
+      code: 'SVG_NOTHING_TO_CUT',
+      severity: 'fail',
+      title: 'SVG operation produced no cuts',
+      detail: svgWarnings[0] ?? 'The design is smaller or narrower than the selected bit.',
+    });
+  }
+  svgWarnings.forEach((w, i) =>
+    preflight.push({ code: `SVG_GEOMETRY_${i + 1}`, severity: 'warn', title: 'SVG geometry note', detail: w }),
+  );
   return { toolpaths, roughSurface, finalSurface, preflight };
 }
 
@@ -1490,10 +1153,14 @@ export function postProcessGcode(
       if (dialect === 'haas_fanuc' || dialect === 'linux_cnc' || dialect === 'centroid_acorn') {
         lines.push(`G43 H${tp.tool.tool_number}`);
       }
-    } else if (idx > 0) {
-      lines.push('M5');
-      lines.push(`(MANUAL TOOL CHANGE TO T${tp.tool.tool_number}: ${safeTool})`);
-      lines.push('M0');
+    } else {
+      if (idx > 0) {
+        lines.push('M5');
+        lines.push(`(MANUAL TOOL CHANGE TO T${tp.tool.tool_number}: ${safeTool})`);
+        lines.push('M0');
+      }
+      // GRBL accepts and ignores T: it lets the checker (and the operator reading the file) know which bit cuts next.
+      lines.push(`T${tp.tool.tool_number}`);
     }
     lines.push(`M3 S${clampedRpm}`);
     // Fanuc/Haas G4 P takes integer milliseconds (decimal P2.0 triggers a Fanuc alarm!)

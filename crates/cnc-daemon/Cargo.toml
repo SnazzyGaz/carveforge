@@ -9,6 +9,7 @@ cnc-core = { path = "../cnc-core" }
 cnc-relief = { path = "../cnc-relief" }
 cnc-cam = { path = "../cnc-cam" }
 cnc-post = { path = "../cnc-post" }
+cnc-verify = { path = "../cnc-verify" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
