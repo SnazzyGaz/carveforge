@@ -1,0 +1,13 @@
+[package]
+name = "cnc-relief"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cnc-core = { path = "../cnc-core" }
+serde.workspace = true
+thiserror.workspace = true
+png.workspace = true
+image.workspace = true
+rayon.workspace = true

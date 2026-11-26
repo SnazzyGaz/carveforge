@@ -1,0 +1,15 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Node / UI build artifacts
+apps/ui/node_modules/
+apps/ui/dist/
+apps/ui/.vite/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

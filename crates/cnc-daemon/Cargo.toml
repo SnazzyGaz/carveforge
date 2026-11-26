@@ -1,0 +1,19 @@
+[package]
+name = "cnc-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cnc-core = { path = "../cnc-core" }
+cnc-relief = { path = "../cnc-relief" }
+cnc-cam = { path = "../cnc-cam" }
+cnc-post = { path = "../cnc-post" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+serialport.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
