@@ -58,7 +58,7 @@ function makeBaseCfg(overrides: Partial<CamPipelineConfig> = {}): CamPipelineCon
 }
 
 describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () => {
-  it('1. Roughing ramp entries NEVER gouge into steep trench walls (12mm trench + 1/4" endmill)', () => {
+  it('1. Roughing ramps & cuts NEVER clip trench walls continuously along any segment (12mm trench + 1/4" endmill)', () => {
     const w = 101;
     const h = 101;
     const size = 100;
@@ -72,26 +72,40 @@ describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () =
     }
     const relief: Heightfield = { width: w, height: h, size_x_mm: size, size_y_mm: size, data };
     const stock = makeStock(size, size, 19);
-    const roughTool = DEFAULT_TOOLS[0]; // 6.35mm flat endmill
-    const cl = computeDropCutterSurface(relief, roughTool, 0.5);
+    const roughTool = DEFAULT_TOOLS[0]; // 6.35mm flat endmill (radius 3.175mm)
+    const r = roughTool.diameter_mm * 0.5;
 
     const res = runCamPipeline(relief, stock, DEFAULT_MACHINES[2], [], makeBaseCfg({ enableRoughing: true, enableFinishing: false }));
     const roughTp = res.toolpaths.find((t) => t.operation === '3d_roughing')!;
     expect(roughTp).toBeDefined();
-    expect(roughTp.moves.length).toBeGreaterThan(10);
+    expect(roughTp.moves.length).toBeGreaterThan(20);
 
-    let gougeCount = 0;
-    for (const m of roughTp.moves) {
-      if (m.kind === 'rapid' || m.kind === 'retract') continue;
-      // Sample drop-cutter surface at (m.x, m.y): tool Z must NEVER dip below cl surface!
-      const gx = Math.min(w - 1, Math.max(0, Math.round((m.x / size) * (w - 1))));
-      const gy = Math.min(h - 1, Math.max(0, Math.round((m.y / size) * (h - 1))));
-      const clZ = cl.data[gy * w + gx];
-      if (m.z < clZ - 0.05) {
-        gougeCount++;
+    // Continuously sample EVERY 0.05mm along EVERY plunge/cut segment (catches diagonal corner clipping!)
+    let wallClipCount = 0;
+    let maxSidewaysClip = 0;
+    for (let i = 1; i < roughTp.moves.length; i++) {
+      const a = roughTp.moves[i - 1];
+      const b = roughTp.moves[i];
+      if (b.kind !== 'cut' && b.kind !== 'plunge') continue;
+      const dist = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+      const steps = Math.max(1, Math.ceil(dist / 0.05));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const px = a.x + (b.x - a.x) * t;
+        const pz = a.z + (b.z - a.z) * t;
+        if (pz < -0.01) {
+          const leftErr = 44 + r - px;
+          const rightErr = px - (56 - r);
+          const err = Math.max(leftErr, rightErr);
+          if (err > 0.05) {
+            wallClipCount++;
+            if (err > maxSidewaysClip) maxSidewaysClip = err;
+          }
+        }
       }
     }
-    expect(gougeCount).toBe(0);
+    expect(maxSidewaysClip).toBeLessThanOrEqual(0.05);
+    expect(wallClipCount).toBe(0);
   });
 
   it('2. Recursive 3D RDP point simplification NEVER drifts past 0.015mm tolerance on a 100mm-radius arc', () => {
@@ -390,5 +404,44 @@ describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () =
       }),
     );
     expect(res.preflight.some((c) => c.code === 'VCARVE_WRONG_BIT' && c.severity === 'fail')).toBe(true);
+  });
+
+  it('10. 5-point star outside offset with 1/4" endmill rolls in circular arcs around every sharp tip (0mm tip clipping)', () => {
+    const cx = 50;
+    const cy = 50;
+    const outerR = 40;
+    const innerR = 16;
+    const toolR = 3.175; // 1/4" endmill
+    const star: Array<[number, number]> = [];
+    const tips: Array<[number, number]> = [];
+    for (let i = 0; i < 10; i++) {
+      const ang = (i * Math.PI) / 5;
+      const rad = i % 2 === 0 ? outerR : innerR;
+      const pt: [number, number] = [cx + rad * Math.cos(ang), cy + rad * Math.sin(ang)];
+      star.push(pt);
+      if (i % 2 === 0) tips.push(pt);
+    }
+    star.push(star[0]);
+
+    const offset = offsetPolylineMm(star, toolR, true);
+    expect(offset.length).toBeGreaterThan(star.length + 20); // arc segments added around all 5 tips
+
+    // Check EVERY segment continuously: no segment may approach closer than `toolR` to ANY sharp star tip!
+    for (const [tx, ty] of tips) {
+      let minDistToTip = Infinity;
+      for (let i = 1; i < offset.length; i++) {
+        const [ax, ay] = offset[i - 1];
+        const [bx, by] = offset[i];
+        const vx = bx - ax;
+        const vy = by - ay;
+        const l2 = vx * vx + vy * vy;
+        const t = l2 > 1e-12 ? Math.min(1, Math.max(0, ((tx - ax) * vx + (ty - ay) * vy) / l2)) : 0;
+        const d = Math.hypot(ax + t * vx - tx, ay + t * vy - ty);
+        if (d < minDistToTip) minDistToTip = d;
+      }
+      // Circular arc maintains tool center at ~3.175mm from the tip (tolerance 0.02mm for 10° chord sag)
+      expect(minDistToTip).toBeGreaterThanOrEqual(toolR - 0.02);
+      expect(minDistToTip).toBeLessThanOrEqual(toolR + 0.05);
+    }
   });
 });

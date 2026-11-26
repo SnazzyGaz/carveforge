@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 const MAX_CAM_GRID_DIM: usize = 2048;
 
@@ -85,6 +85,8 @@ struct AppState {
     stream_lines: RwLock<Vec<String>>,
     serial_tx: Mutex<Option<Sender<SerialWorkerMsg>>>,
     auth_token: String,
+    lan_mode: bool,
+    extra_allowed_origins: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -141,7 +143,10 @@ struct MachineCommandRequest {
     spindle_override_pct: Option<u32>,
     stock_w_mm: Option<f64>,
     stock_h_mm: Option<f64>,
+    stock_thickness_mm: Option<f64>,
+    stock_origin: Option<String>,
     safe_z_mm: Option<f64>,
+    probe_plate_mm: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -160,15 +165,64 @@ struct WsQuery {
     token: Option<String>,
 }
 
+fn is_private_lan_host(host: &str) -> bool {
+    if host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let oct = ip.octets();
+        return oct[0] == 10
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+            || (oct[0] == 192 && oct[1] == 168);
+    }
+    false
+}
+
+fn is_origin_allowed(origin: &str, lan_mode: bool, extra_allowed: &[String]) -> bool {
+    if matches!(
+        origin,
+        "http://localhost:5173"
+            | "http://127.0.0.1:5173"
+            | "http://localhost:4173"
+            | "http://127.0.0.1:4173"
+            | "http://localhost:7410"
+            | "http://127.0.0.1:7410"
+            | "tauri://localhost"
+    ) {
+        return true;
+    }
+    if extra_allowed.iter().any(|o| o == origin) {
+        return true;
+    }
+    if lan_mode {
+        if let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) {
+            let host = rest.split(':').next().unwrap_or("");
+            if is_private_lan_host(host) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn trace_bounds_for_origin(
+    w: f64,
+    h: f64,
+    thickness: f64,
+    safe_z: f64,
+    origin: &str,
+) -> (f64, f64, f64, f64, f64) {
+    match origin {
+        "top_center" => (-w * 0.5, -h * 0.5, w * 0.5, h * 0.5, safe_z),
+        "spoilboard_bottom_left" => (0.0, 0.0, w, h, thickness + safe_z),
+        _ => (0.0, 0.0, w, h, safe_z),
+    }
+}
+
 fn require_auth(headers: &HeaderMap, state: &AppState) -> Result<(), (StatusCode, String)> {
-    // Reject cross-origin requests from arbitrary websites even if they guess localhost!
+    // Reject cross-origin requests from arbitrary public websites (works for both localhost & LAN/tablet mode!)
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let allowed = origin == "http://localhost:5173"
-            || origin == "http://127.0.0.1:5173"
-            || origin == "http://localhost:7410"
-            || origin == "http://127.0.0.1:7410"
-            || origin == "tauri://localhost";
-        if !allowed {
+        if !is_origin_allowed(origin, state.lan_mode, &state.extra_allowed_origins) {
             return Err((StatusCode::FORBIDDEN, format!("Origin '{}' is not allowed", origin)));
         }
     }
@@ -191,12 +245,19 @@ async fn main() {
 
     // Require an explicit session token (configurable via CARVEFORGE_TOKEN, default local dev key only on loopback)
     let host = std::env::var("CARVEFORGE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let lan_mode = host != "127.0.0.1" && host != "localhost";
     let auth_token = std::env::var("CARVEFORGE_TOKEN").unwrap_or_else(|_| {
-        if host != "127.0.0.1" && host != "localhost" {
+        if lan_mode {
             panic!("CARVEFORGE_TOKEN MUST be explicitly set when binding CARVEFORGE_HOST={}", host);
         }
         "carveforge-local-session".into()
     });
+    let extra_allowed_origins: Vec<String> = std::env::var("CARVEFORGE_ALLOWED_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let (tx, _) = broadcast::channel(128);
     let state = Arc::new(AppState {
@@ -205,6 +266,8 @@ async fn main() {
         stream_lines: RwLock::new(Vec::new()),
         serial_tx: Mutex::new(None),
         auth_token,
+        lan_mode,
+        extra_allowed_origins: extra_allowed_origins.clone(),
     });
 
     // Background virtual motion loop (runs only when mode == "virtual")
@@ -230,16 +293,15 @@ async fn main() {
         }
     });
 
-    // Strict CORS allowlist: ONLY local CarveForge UI origins — never arbitrary websites!
-    let allowed_origins = [
-        HeaderValue::from_static("http://localhost:5173"),
-        HeaderValue::from_static("http://127.0.0.1:5173"),
-        HeaderValue::from_static("http://localhost:7410"),
-        HeaderValue::from_static("http://127.0.0.1:7410"),
-        HeaderValue::from_static("tauri://localhost"),
-    ];
+    // Dynamic CORS predicate: allows localhost, optional CARVEFORGE_ALLOWED_ORIGINS, and private LAN IPs in LAN mode!
+    let cors_extra = extra_allowed_origins;
     let cors = CorsLayer::new()
-        .allow_origin(allowed_origins)
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            origin
+                .to_str()
+                .map(|o| is_origin_allowed(o, lan_mode, &cors_extra))
+                .unwrap_or(false)
+        }))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
@@ -724,34 +786,44 @@ async fn machine_command(
                 let _ = serial_tx.send(SerialWorkerMsg::SendLine(line.into()));
             }
             "probe_z" => {
-                // SAFE REAL-HARDWARE Z-PROBE SEQUENCE:
+                // SAFE REAL-HARDWARE Z-PROBE SEQUENCE WITH TOUCH-PLATE THICKNESS:
                 // 1) Relative G91 probe down up to 25mm at slow 100mm/min
-                // 2) Set WCS Z=0 at contact point (G10 L20 P1 Z0)
+                // 2) Set WCS Z=<plate_mm> at contact point (G10 L20 P1 Z{plate})
                 // 3) Retract cleanly +5mm in G91, then restore G90 absolute mode!
+                let plate = cmd.probe_plate_mm.unwrap_or(0.0).clamp(0.0, 50.0);
                 let _ = serial_tx.send(SerialWorkerMsg::SendSequence(vec![
                     "G91 G21 G38.2 Z-25 F100".into(),
-                    "G10 L20 P1 Z0".into(),
+                    format!("G10 L20 P1 Z{:.3}", plate),
                     "G91 G0 Z5".into(),
                     "G90".into(),
                 ]));
                 let mut st = state.status.write().await;
-                st.last_message = "Z Touch Probe sequence started (G91 G38.2 → G10 L20 Z0 → Retract +5mm)...".into();
+                st.last_message = format!(
+                    "Z Touch Probe started (plate {:.2}mm: G91 G38.2 → G10 L20 Z{:.2} → Retract +5mm)...",
+                    plate, plate
+                );
                 let _ = state.tx.send(st.clone());
             }
             "trace" => {
                 let w = cmd.stock_w_mm.unwrap_or(100.0).clamp(1.0, 2000.0);
                 let h = cmd.stock_h_mm.unwrap_or(100.0).clamp(1.0, 2000.0);
+                let thickness = cmd.stock_thickness_mm.unwrap_or(19.0).clamp(1.0, 300.0);
                 let sz = cmd.safe_z_mm.unwrap_or(14.0).clamp(2.0, 100.0);
+                let origin = cmd.stock_origin.as_deref().unwrap_or("top_front_left");
+                let (x0, y0, x1, y1, z_safe) = trace_bounds_for_origin(w, h, thickness, sz, origin);
                 let _ = serial_tx.send(SerialWorkerMsg::SendSequence(vec![
-                    format!("G90 G21 G0 Z{:.3}", sz),
-                    "G0 X0 Y0".into(),
-                    format!("G0 X{:.3} Y0", w),
-                    format!("G0 X{:.3} Y{:.3}", w, h),
-                    format!("G0 X0 Y{:.3}", h),
-                    "G0 X0 Y0".into(),
+                    format!("G90 G21 G0 Z{:.3}", z_safe),
+                    format!("G0 X{:.3} Y{:.3}", x0, y0),
+                    format!("G0 X{:.3} Y{:.3}", x1, y0),
+                    format!("G0 X{:.3} Y{:.3}", x1, y1),
+                    format!("G0 X{:.3} Y{:.3}", x0, y1),
+                    format!("G0 X{:.3} Y{:.3}", x0, y0),
                 ]));
                 let mut st = state.status.write().await;
-                st.last_message = format!("Dry-Run Perimeter Trace ({:.0}×{:.0}mm at Z={:.1}mm) sent.", w, h, sz);
+                st.last_message = format!(
+                    "Dry-Run Perimeter Trace ({:.0}×{:.0}mm, {} at Z={:.1}mm) sent.",
+                    w, h, origin, z_safe
+                );
                 let _ = state.tx.send(st.clone());
             }
             "override" => {
@@ -859,17 +931,28 @@ async fn machine_command(
             );
         }
         "probe_z" => {
-            st.wcs_offset[2] = 0.0;
+            let plate = cmd.probe_plate_mm.unwrap_or(0.0).clamp(0.0, 50.0);
+            st.wcs_offset[2] = -plate;
             st.machine_pos[2] = 5.0;
-            st.work_pos[2] = 5.0;
-            st.last_message = "Z Touch Probe complete — Z=0 set, retracted to Z=+5.0mm.".into();
+            st.work_pos[2] = plate + 5.0;
+            st.last_message = format!(
+                "Z Touch Probe complete (plate {:.2}mm) — retracted to Z=+{:.2}mm.",
+                plate,
+                plate + 5.0
+            );
         }
         "trace" => {
             let w = cmd.stock_w_mm.unwrap_or(100.0);
             let h = cmd.stock_h_mm.unwrap_or(100.0);
+            let thickness = cmd.stock_thickness_mm.unwrap_or(19.0);
             let sz = cmd.safe_z_mm.unwrap_or(14.0);
-            st.work_pos = [0.0, 0.0, sz];
-            st.last_message = format!("Dry-Run Perimeter Trace ({:.0}×{:.0}mm at Z={:.1}mm) complete.", w, h, sz);
+            let origin = cmd.stock_origin.as_deref().unwrap_or("top_front_left");
+            let (x0, y0, _x1, _y1, z_safe) = trace_bounds_for_origin(w, h, thickness, sz, origin);
+            st.work_pos = [x0, y0, z_safe];
+            st.last_message = format!(
+                "Dry-Run Perimeter Trace ({:.0}×{:.0}mm, {} at Z={:.1}mm) complete.",
+                w, h, origin, z_safe
+            );
         }
         "override" => {
             if let Some(f) = cmd.feed_override_pct {
@@ -952,10 +1035,17 @@ async fn start_stream(
 }
 
 async fn ws_handler(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     Query(q): Query<WsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    // Enforce Origin check on WebSocket handshakes too — browsers send Origin on WS even without CORS!
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if !is_origin_allowed(origin, state.lan_mode, &state.extra_allowed_origins) {
+            return Err((StatusCode::FORBIDDEN, format!("WebSocket origin '{}' is not allowed", origin)));
+        }
+    }
     if q.token.as_deref() != Some(state.auth_token.as_str()) {
         return Err((StatusCode::UNAUTHORIZED, "Invalid WebSocket token".into()));
     }
@@ -1008,5 +1098,37 @@ fn apply_virtual_gcode_line(st: &mut MachineStatus, line: &str) {
         } else if upper == "M5" {
             st.spindle_rpm = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_allowlist_blocks_public_sites_and_supports_lan_tablets() {
+        assert!(is_origin_allowed("http://localhost:5173", false, &[]));
+        assert!(!is_origin_allowed("https://evil.example", false, &[]));
+        assert!(!is_origin_allowed("http://192.168.1.42:5173", false, &[]));
+        // In LAN mode, private RFC-1918 tablet origins are allowed while public origins stay blocked
+        assert!(is_origin_allowed("http://192.168.1.42:5173", true, &[]));
+        assert!(is_origin_allowed("http://10.0.0.15:7410", true, &[]));
+        assert!(!is_origin_allowed("https://evil.example", true, &[]));
+    }
+
+    #[test]
+    fn dry_run_trace_respects_wcs_origin_modes() {
+        assert_eq!(
+            trace_bounds_for_origin(200.0, 100.0, 19.0, 14.0, "top_front_left"),
+            (0.0, 0.0, 200.0, 100.0, 14.0)
+        );
+        assert_eq!(
+            trace_bounds_for_origin(200.0, 100.0, 19.0, 14.0, "top_center"),
+            (-100.0, -50.0, 100.0, 50.0, 14.0)
+        );
+        assert_eq!(
+            trace_bounds_for_origin(200.0, 100.0, 19.0, 14.0, "spoilboard_bottom_left"),
+            (0.0, 0.0, 200.0, 100.0, 33.0)
+        );
     }
 }

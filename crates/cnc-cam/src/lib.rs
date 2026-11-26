@@ -107,11 +107,35 @@ impl ToolKernel {
         }
         Self { offsets }
     }
+
+    /// Conservative pixel-footprint kernel for drop-cutter collision avoidance:
+    /// models each heightfield sample as spanning up to one grid cell `(dx, dy)` so steep walls
+    /// between adjacent grid samples are never clipped by grid-quantization gaps!
+    fn build_conservative(tool: &Tool, dx_mm: f64, dy_mm: f64) -> Self {
+        let r_max = tool.diameter_mm * 0.5;
+        let rx = ((r_max + dx_mm) / dx_mm).ceil() as isize;
+        let ry = ((r_max + dy_mm) / dy_mm).ceil() as isize;
+        let mut offsets = Vec::new();
+        for oy in -ry..=ry {
+            for ox in -rx..=rx {
+                let cx = ((ox.unsigned_abs() as f64) * dx_mm - dx_mm).max(0.0);
+                let cy = ((oy.unsigned_abs() as f64) * dy_mm - dy_mm).max(0.0);
+                let min_dist = (cx * cx + cy * cy).sqrt();
+                if let Some(k_h) = tool.profile_height_at_radius(min_dist) {
+                    offsets.push((ox, oy, k_h as f32));
+                }
+            }
+        }
+        if offsets.is_empty() {
+            offsets.push((0, 0, 0.0));
+        }
+        Self { offsets }
+    }
 }
 
-/// Computes the exact collision-free tool-center heightfield H_CL(x, y) via Minkowski morphological dilation:
+/// Computes the collision-free tool-center heightfield H_CL(x, y) via Minkowski morphological dilation:
 ///   H_CL(x, y) = max_{(ox, oy) in Tool} ( Z_relief(x + ox, y + oy) - K(ox, oy) ) + allowance_mm
-/// Every point on `H_CL` guarantees the tool tip/flutes never gouge the target relief surface.
+/// Uses conservative pixel-footprint radius so steep vertical walls between grid samples are not clipped.
 pub fn compute_drop_cutter_surface(
     relief_z_mm: &Heightfield,
     tool: &Tool,
@@ -121,7 +145,7 @@ pub fn compute_drop_cutter_surface(
     let h = relief_z_mm.height;
     let dx_mm = relief_z_mm.size_x_mm / (w.saturating_sub(1).max(1)) as f64;
     let dy_mm = relief_z_mm.size_y_mm / (h.saturating_sub(1).max(1)) as f64;
-    let kernel = ToolKernel::build(tool, dx_mm, dy_mm);
+    let kernel = ToolKernel::build_conservative(tool, dx_mm, dy_mm);
     let allow = allowance_mm as f32;
 
     let mut out = vec![0.0f32; w * h];
@@ -277,6 +301,22 @@ pub struct RoughingParams {
     pub allowance_mm: f64,
 }
 
+/// Evaluates the maximum conservative drop-cutter Z along the horizontal segment `(x0, y) -> (x1, y)`
+/// so no linear roughing move can ever cut diagonally through a wall corner between samples.
+fn max_cl_along_x_segment(cl: &Heightfield, x0: f64, x1: f64, y: f64) -> f64 {
+    let dx_grid = cl.size_x_mm / (cl.width.saturating_sub(1).max(1)) as f64;
+    let step = (dx_grid * 0.5).clamp(0.1, 0.5);
+    let dist = (x1 - x0).abs();
+    let n = (dist / step).ceil().max(1.0) as usize;
+    let mut hi = f64::NEG_INFINITY;
+    for s in 0..=n {
+        let t = s as f64 / n as f64;
+        let rx = x0 + (x1 - x0) * t;
+        hi = hi.max(sample_cl_conservative(cl, rx, y));
+    }
+    hi
+}
+
 /// Generates a Z-level 3D Roughing toolpath leaving `allowance_mm` skin for finishing.
 /// Returns `(Toolpath, simulated_post_roughing_surface)` so finishing can run **Automatic Rest Machining**!
 pub fn generate_roughing_pass(
@@ -291,9 +331,10 @@ pub fn generate_roughing_pass(
         .copied()
         .fold(0.0f32, f32::min) as f64;
 
+    let dx_grid = cl.size_x_mm / (cl.width.saturating_sub(1).max(1)) as f64;
     let stepdown = params.stepdown_mm.max(0.5);
     let stepover_mm = (params.tool.diameter_mm * (params.stepover_pct / 100.0)).max(0.5);
-    let sample_step_mm = (params.tool.diameter_mm * 0.25).clamp(0.5, 2.5);
+    let sample_step_mm = (params.tool.diameter_mm * 0.25).min(dx_grid).clamp(0.25, 1.5);
 
     let mut moves = Vec::new();
     let levels = ((-min_z) / stepdown).ceil().max(1.0) as usize;
@@ -311,6 +352,8 @@ pub fn generate_roughing_pass(
         while y <= y_end + 1e-6 {
             let reverse = row_idx % 2 == 1;
             let mut in_cut = false;
+            let mut prev_x = if reverse { x_end } else { x_start };
+            let mut prev_z = stock.safe_z_mm;
             let n_steps = (((x_end - x_start) / sample_step_mm).ceil() as usize).max(1);
 
             for i in 0..=n_steps {
@@ -327,10 +370,25 @@ pub fn generate_roughing_pass(
                 if surf_z < prev_level - 0.05 {
                     let target_z = surf_z.max(z_level);
                     if !in_cut {
-                        // Safe straight-up retract + surface-checked 15° linear ramp (NEVER gouges relief wall!)
+                        // Find the longest strictly wall-clear ramp span [x, clear_end_x] where cl(rx, y) <= target_z everywhere!
                         let ramp_dir = if reverse { -1.0 } else { 1.0 };
-                        let ramp_dist = ((prev_level - target_z).abs() / 15.0_f64.to_radians().tan()).clamp(2.5, 10.0);
-                        let ramp_end_x = (x + ramp_dir * ramp_dist).clamp(x_start, x_end);
+                        let max_ramp_dist = ((prev_level - target_z).abs() / 15.0_f64.to_radians().tan()).clamp(2.5, 10.0);
+                        let probe_step = (dx_grid * 0.25).clamp(0.05, 0.25);
+                        let probe_n = (max_ramp_dist / probe_step).ceil().max(1.0) as usize;
+                        let mut clear_end_x = x;
+                        for ps in 1..=probe_n {
+                            let d = (ps as f64 * probe_step).min(max_ramp_dist);
+                            let rx = x + ramp_dir * d;
+                            if rx < x_start || rx > x_end {
+                                break;
+                            }
+                            if sample_cl_conservative(&cl, rx, y) <= target_z + 1e-5 {
+                                clear_end_x = rx;
+                            } else {
+                                break;
+                            }
+                        }
+
                         moves.push(ToolpathMove {
                             kind: MoveKind::Rapid,
                             x,
@@ -345,48 +403,70 @@ pub fn generate_roughing_pass(
                             z: prev_level + 1.0,
                             feed_mm_min: params.feed_mm_min,
                         });
-                        let ramp_steps = 6usize;
-                        let mut reached_x = x;
-                        for rs in 1..=ramp_steps {
-                            let frac_r = rs as f64 / ramp_steps as f64;
-                            let rx = x + (ramp_end_x - x) * frac_r;
-                            let ideal_rz = (prev_level + 1.0) + (target_z - (prev_level + 1.0)) * frac_r;
-                            let safe_rz = ideal_rz.max(sample_cl_conservative(&cl, rx, y));
+                        if (clear_end_x - x).abs() >= 0.25 {
+                            // Continuous ramp along strictly clear interval [x, clear_end_x]: z >= target_z >= cl everywhere!
                             moves.push(ToolpathMove {
                                 kind: MoveKind::Plunge,
-                                x: rx,
+                                x: clear_end_x,
                                 y,
-                                z: safe_rz,
+                                z: target_z,
                                 feed_mm_min: params.plunge_mm_min,
                             });
-                            reached_x = rx;
-                        }
-                        // Return along the surface-checked path back to `x` without gouging any intermediate wall
-                        for rs in (0..ramp_steps).rev() {
-                            let frac_r = rs as f64 / ramp_steps as f64;
-                            let rx = x + (reached_x - x) * frac_r;
-                            let safe_rz = target_z.max(sample_cl_conservative(&cl, rx, y));
                             moves.push(ToolpathMove {
                                 kind: MoveKind::Cut,
-                                x: rx,
+                                x,
                                 y,
-                                z: safe_rz,
+                                z: target_z,
                                 feed_mm_min: params.feed_mm_min,
+                            });
+                        } else {
+                            // Narrow slot: safe vertical plunge directly at x (zero horizontal wall contact)
+                            moves.push(ToolpathMove {
+                                kind: MoveKind::Plunge,
+                                x,
+                                y,
+                                z: target_z,
+                                feed_mm_min: params.plunge_mm_min,
                             });
                         }
                         in_cut = true;
+                        prev_x = x;
+                        prev_z = target_z;
                     } else {
-                        moves.push(ToolpathMove {
-                            kind: MoveKind::Cut,
-                            x,
-                            y,
-                            z: target_z,
-                            feed_mm_min: params.feed_mm_min,
-                        });
+                        // Guarantee no diagonal cut clips a wall corner between prev_x and x!
+                        let seg_clear_z = max_cl_along_x_segment(&cl, prev_x, x, y).max(prev_z).max(target_z);
+                        if seg_clear_z > prev_z + 1e-4 {
+                            moves.push(ToolpathMove {
+                                kind: MoveKind::Cut,
+                                x: prev_x,
+                                y,
+                                z: seg_clear_z,
+                                feed_mm_min: params.feed_mm_min,
+                            });
+                        }
+                        if (x - prev_x).abs() > 1e-6 || (seg_clear_z - target_z).abs() <= 1e-4 {
+                            moves.push(ToolpathMove {
+                                kind: MoveKind::Cut,
+                                x,
+                                y,
+                                z: seg_clear_z,
+                                feed_mm_min: params.feed_mm_min,
+                            });
+                        }
+                        if target_z < seg_clear_z - 1e-4 {
+                            moves.push(ToolpathMove {
+                                kind: MoveKind::Plunge,
+                                x,
+                                y,
+                                z: target_z,
+                                feed_mm_min: params.plunge_mm_min,
+                            });
+                        }
+                        prev_x = x;
+                        prev_z = target_z;
                     }
                 } else if in_cut {
                     // Retract STRAIGHT UP at the last cut X before any horizontal rapid!
-                    let prev_x = moves.last().map(|m| m.x).unwrap_or(x);
                     moves.push(ToolpathMove {
                         kind: MoveKind::Retract,
                         x: prev_x,
@@ -399,10 +479,9 @@ pub fn generate_roughing_pass(
             }
 
             if in_cut {
-                let last_x = if reverse { x_start } else { x_end };
                 moves.push(ToolpathMove {
                     kind: MoveKind::Retract,
-                    x: last_x,
+                    x: prev_x,
                     y,
                     z: stock.safe_z_mm,
                     feed_mm_min: params.feed_mm_min,
@@ -930,5 +1009,73 @@ mod tests {
         }];
         let audit = run_preflight_audit(&[tp], &stock, machine, &clamps);
         assert!(audit.iter().any(|c| c.code == "CLAMP_COLLISION" && c.severity == "fail"));
+    }
+
+    #[test]
+    fn roughing_ramps_and_cuts_never_clip_trench_walls_continuously() {
+        // 12mm-wide trench (X=44..56mm, Z=-10mm) surrounded by Z=0 walls with 1/4" (6.35mm) flat endmill
+        let w = 101usize;
+        let h = 101usize;
+        let size = 100.0;
+        let mut data = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let xm = (x as f64 / (w - 1) as f64) * size;
+                data[y * w + x] = if (44.0..=56.0).contains(&xm) { -10.0 } else { 0.0 };
+            }
+        }
+        let relief = Heightfield {
+            width: w,
+            height: h,
+            size_x_mm: size,
+            size_y_mm: size,
+            data,
+        };
+        let stock = Stock {
+            width_mm: size,
+            height_mm: size,
+            thickness_mm: 19.0,
+            ..Default::default()
+        };
+        let tool = default_tools()[0].clone(); // 6.35mm flat endmill (radius 3.175mm)
+        let r = tool.diameter_mm * 0.5;
+        let (tp, _) = generate_roughing_pass(
+            &relief,
+            &stock,
+            &RoughingParams {
+                tool,
+                rpm: 18000,
+                feed_mm_min: 2000.0,
+                plunge_mm_min: 600.0,
+                stepdown_mm: 3.0,
+                stepover_pct: 45.0,
+                allowance_mm: 0.5,
+            },
+        );
+        assert!(tp.moves.len() > 20);
+
+        // Continuously sample every 0.05mm along EVERY plunge/cut segment:
+        // Whenever tool tip is below Z=0, tool center X MUST stay strictly inside [44 + r, 56 - r]!
+        for pair in tp.moves.windows(2) {
+            let a = pair[0];
+            let b = pair[1];
+            if !matches!(b.kind, MoveKind::Cut | MoveKind::Plunge) {
+                continue;
+            }
+            let dist = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2) + (b.z - a.z).powi(2)).sqrt();
+            let steps = (dist / 0.05).ceil().max(1.0) as usize;
+            for s in 0..=steps {
+                let t = s as f64 / steps as f64;
+                let px = a.x + (b.x - a.x) * t;
+                let pz = a.z + (b.z - a.z) * t;
+                if pz < -0.01 {
+                    assert!(
+                        px >= 44.0 + r - 0.01 && px <= 56.0 - r + 0.01,
+                        "Wall clip detected along segment ({:.3},{:.3})->({:.3},{:.3}) at px={:.3}, pz={:.3} (allowed [{:.3}, {:.3}])",
+                        a.x, a.z, b.x, b.z, px, pz, 44.0 + r, 56.0 - r
+                    );
+                }
+            }
+        }
     }
 }

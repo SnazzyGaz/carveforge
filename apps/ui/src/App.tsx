@@ -93,8 +93,24 @@ import { SignStudioModal } from './components/SignStudioModal';
 type WorkspaceTab = 'relief' | 'cam' | 'simulate' | 'machine';
 type DisplayUnit = 'mm' | 'in';
 
-const DAEMON_URL = 'http://127.0.0.1:7410';
-const DAEMON_TOKEN = 'carveforge-local-session';
+const DAEMON_URL = (() => {
+  if (typeof window === 'undefined') return 'http://127.0.0.1:7410';
+  const qp = new URLSearchParams(window.location.search).get('daemon');
+  if (qp) return qp.replace(/\/$/, '');
+  const host = window.location.hostname || '127.0.0.1';
+  // Works seamlessly on both localhost and LAN tablets pointing at the host PC's IP!
+  return `http://${host === 'localhost' ? '127.0.0.1' : host}:7410`;
+})();
+const DAEMON_TOKEN = (() => {
+  if (typeof window === 'undefined') return 'carveforge-local-session';
+  const qp = new URLSearchParams(window.location.search).get('token');
+  if (qp) return qp;
+  try {
+    return localStorage.getItem('carveforge_daemon_token') || 'carveforge-local-session';
+  } catch {
+    return 'carveforge-local-session';
+  }
+})();
 
 function daemonHeaders(): Record<string, string> {
   return {
@@ -286,6 +302,7 @@ export default function App() {
   // 5. Post-Processor, USB Serial Port Picker & Machine Control / Daemon State
   const [dialect, setDialect] = useState<PostDialect>('grbl');
   const [jogStep, setJogStep] = useState<number>(10);
+  const [probePlateMm, setProbePlateMm] = useState<number>(0);
   const [daemonConnected, setDaemonConnected] = useState(false);
   const [availablePorts, setAvailablePorts] = useState<Array<{ name: string; description: string }>>([
     { name: 'VIRTUAL-CNC', description: 'Built-in Virtual CNC Simulator' },
@@ -1095,7 +1112,10 @@ export default function App() {
     spindle_override_pct?: number;
     stock_w_mm?: number;
     stock_h_mm?: number;
+    stock_thickness_mm?: number;
+    stock_origin?: OriginMode;
     safe_z_mm?: number;
+    probe_plate_mm?: number;
   }) => {
     const usingDaemon = daemonConnected || daemonEverConnectedRef.current || machineStatus.mode !== 'browser_sim';
     if (usingDaemon) {
@@ -1169,13 +1189,18 @@ export default function App() {
         for (let i = 0; i < 3; i++) next.work_pos[i] = next.machine_pos[i] - next.wcs_offset[i];
         next.last_message = `[Browser Sim] Work zero set for ${(payload.axis ?? 'XYZ').toUpperCase()}.`;
       } else if (payload.action === 'probe_z') {
-        next.wcs_offset[2] = next.machine_pos[2];
-        next.work_pos[2] = 5;
+        const plate = Math.max(0, Math.min(50, payload.probe_plate_mm ?? 0));
+        next.wcs_offset[2] = next.machine_pos[2] - plate;
+        next.work_pos[2] = plate + 5;
         next.machine_pos[2] += 5;
-        next.last_message = '[Browser Sim] Z Touch Probe: Z=0 locked & retracted +5mm.';
+        next.last_message = `[Browser Sim] Z Touch Probe (plate ${plate.toFixed(2)}mm): Z=${plate.toFixed(2)} set & retracted +5mm.`;
       } else if (payload.action === 'trace') {
-        next.work_pos = [0, 0, stock.safe_z_mm];
-        next.last_message = `[Browser Sim] Dry-Run Perimeter Trace (${stock.width_mm}×${stock.height_mm}mm at Z=${stock.safe_z_mm}mm).`;
+        const x0 = stock.origin === 'top_center' ? -stock.width_mm * 0.5 : 0;
+        const y0 = stock.origin === 'top_center' ? -stock.height_mm * 0.5 : 0;
+        const zSafe =
+          stock.origin === 'spoilboard_bottom_left' ? stock.thickness_mm + stock.safe_z_mm : stock.safe_z_mm;
+        next.work_pos = [x0, y0, zSafe];
+        next.last_message = `[Browser Sim] Dry-Run Perimeter Trace (${stock.width_mm}×${stock.height_mm}mm, ${stock.origin} at Z=${zSafe.toFixed(1)}mm).`;
       } else if (payload.action === 'override') {
         if (typeof payload.feed_override_pct === 'number') {
           next.feed_override_pct = Math.max(10, Math.min(200, payload.feed_override_pct));
@@ -2998,9 +3023,39 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Touch-Plate Thickness for Z-Probe (0mm = direct bit contact, 15mm = standard aluminum block) */}
+                  <div className="flex items-center justify-between gap-2 text-[11px] bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                    <span className="text-slate-400">Touch Plate ({unit})</span>
+                    <div className="flex items-center gap-1.5">
+                      {[0, 15, 19.05].map((p) => (
+                        <button
+                          key={p}
+                          onClick={() => setProbePlateMm(p)}
+                          className={`px-1.5 py-0.5 rounded font-mono text-[10px] border cursor-pointer ${
+                            Math.abs(probePlateMm - p) < 0.05
+                              ? 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                              : 'bg-slate-900 border-slate-700 text-slate-400'
+                          }`}
+                        >
+                          {p === 0 ? 'None' : `${p}mm`}
+                        </button>
+                      ))}
+                      <NumericInput
+                        valueMm={probePlateMm}
+                        onCommitMm={setProbePlateMm}
+                        minMm={0}
+                        maxMm={50}
+                        unitDivisor={unitDivisor}
+                        decimals={2}
+                        ariaLabel="Touch Plate Thickness"
+                        className="w-16 bg-slate-900 border border-slate-700 focus:border-cyan-400 focus:outline-none rounded px-1.5 py-0.5 font-mono text-[11px] text-slate-100 text-right"
+                      />
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <button
-                      onClick={() => sendMachineCmd({ action: 'probe_z' })}
+                      onClick={() => sendMachineCmd({ action: 'probe_z', probe_plate_mm: probePlateMm })}
                       className="py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 font-medium cursor-pointer"
                     >
                       Z Touch Probe
@@ -3011,6 +3066,8 @@ export default function App() {
                           action: 'trace',
                           stock_w_mm: stock.width_mm,
                           stock_h_mm: stock.height_mm,
+                          stock_thickness_mm: stock.thickness_mm,
+                          stock_origin: stock.origin,
                           safe_z_mm: stock.safe_z_mm,
                         })
                       }

@@ -177,15 +177,18 @@ function sampleHfConservative(hf: Heightfield, xMm: number, yMm: number): number
   return Math.max(a, b, c, d);
 }
 
-function buildKernel(tool: Tool, dxMm: number, dyMm: number): Array<[number, number, number]> {
+function buildKernel(tool: Tool, dxMm: number, dyMm: number, conservative = false): Array<[number, number, number]> {
   const rMax = tool.diameter_mm * 0.5;
   // Never artificially cap cutter radius — large bits on small boards must keep their full physical geometry!
-  const rx = Math.ceil(rMax / Math.max(1e-4, dxMm));
-  const ry = Math.ceil(rMax / Math.max(1e-4, dyMm));
+  // In conservative drop-cutter mode, account for the 1-cell grid quantization footprint so steep walls are never clipped!
+  const rx = Math.ceil((rMax + (conservative ? dxMm : 0)) / Math.max(1e-4, dxMm));
+  const ry = Math.ceil((rMax + (conservative ? dyMm : 0)) / Math.max(1e-4, dyMm));
   const offsets: Array<[number, number, number]> = [];
   for (let oy = -ry; oy <= ry; oy++) {
     for (let ox = -rx; ox <= rx; ox++) {
-      const dist = Math.hypot(ox * dxMm, oy * dyMm);
+      const dist = conservative
+        ? Math.hypot(Math.max(0, Math.abs(ox) * dxMm - dxMm), Math.max(0, Math.abs(oy) * dyMm - dyMm))
+        : Math.hypot(ox * dxMm, oy * dyMm);
       const kh = toolProfileHeightAtRadius(tool, dist);
       if (kh !== null) offsets.push([ox, oy, kh]);
     }
@@ -194,7 +197,7 @@ function buildKernel(tool: Tool, dxMm: number, dyMm: number): Array<[number, num
   return offsets;
 }
 
-/** Exact collision-free Minkowski morphological dilation drop-cutter surface. */
+/** Collision-free Minkowski morphological dilation drop-cutter surface (conservative pixel-footprint kernel). */
 export function computeDropCutterSurface(
   reliefZ: Heightfield,
   tool: Tool,
@@ -203,7 +206,7 @@ export function computeDropCutterSurface(
   const { width: w, height: h, size_x_mm, size_y_mm, data } = reliefZ;
   const dx = size_x_mm / Math.max(1, w - 1);
   const dy = size_y_mm / Math.max(1, h - 1);
-  const kernel = buildKernel(tool, dx, dy);
+  const kernel = buildKernel(tool, dx, dy, true);
   const out = new Float32Array(w * h);
 
   for (let y = 0; y < h; y++) {
@@ -508,7 +511,10 @@ export function offsetPolylineMm(
   }
 
   const out: Array<[number, number]> = [];
-  const miterLimit = 1.6; // Allows exact 90° miter (sqrt(2)=1.414) without clipping, bevels acute spikes!
+  const offSign = offsetMm >= 0 ? 1 : -1;
+  const radius = Math.abs(offsetMm);
+  const concaveMiterLimit = 2.5;
+
   for (let i = 0; i < n; i++) {
     const prev = work[(i - 1 + n) % n];
     const curr = work[i];
@@ -535,25 +541,36 @@ export function offsetPolylineMm(
     }
 
     const dot = Math.max(-1, Math.min(1, n1x * n2x + n1y * n2y));
+    const cross = n1x * n2y - n1y * n2x;
+    // Convex (outside) turn: roll around `curr` in a circular arc of radius `|offsetMm|` so sharp tips (stars, A/V/W/M) lose 0mm!
+    const isConvexOuterTurn = cross * sign * offSign > 1e-6 || (dot < -0.999 && offSign > 0);
+    if (isConvexOuterTurn) {
+      const a1 = Math.atan2(n1y * offSign, n1x * offSign);
+      let dTheta = Math.atan2(cross, dot);
+      // Ensure arc sweeps around the outside (matching the turn direction)
+      if (dTheta * sign * offSign < 0) {
+        dTheta += dTheta < 0 ? Math.PI * 2 : -Math.PI * 2;
+      }
+      const arcSegs = Math.max(2, Math.ceil(Math.abs(dTheta) / ((10 * Math.PI) / 180)));
+      for (let s = 0; s <= arcSegs; s++) {
+        const ang = a1 + (dTheta * s) / arcSegs;
+        out.push([curr[0] + Math.cos(ang) * radius, curr[1] + Math.sin(ang) * radius]);
+      }
+      continue;
+    }
+
+    // Concave (inside) turn or straight edge: exact miter intersection of offset lines
     const bx = n1x + n2x;
     const by = n1y + n2y;
     const bl = Math.hypot(bx, by);
     if (bl < 1e-5) {
-      // 180° hairpin turn: bevel cleanly
       out.push([curr[0] + n1x * offsetMm, curr[1] + n1y * offsetMm]);
-      out.push([curr[0] + n2x * offsetMm, curr[1] + n2y * offsetMm]);
       continue;
     }
     const cosHalf = Math.sqrt(Math.max(1e-6, (1 + dot) * 0.5));
-    const miterScale = 1 / cosHalf;
-    if (miterScale <= miterLimit) {
-      const dist = offsetMm * miterScale;
-      out.push([curr[0] + (bx / bl) * dist, curr[1] + (by / bl) * dist]);
-    } else {
-      // Sharp acute spike: bevel with 2 corner points so it neither shoots out nor clips inward
-      out.push([curr[0] + n1x * offsetMm, curr[1] + n1y * offsetMm]);
-      out.push([curr[0] + n2x * offsetMm, curr[1] + n2y * offsetMm]);
-    }
+    const miterScale = Math.min(concaveMiterLimit, 1 / cosHalf);
+    const dist = offsetMm * miterScale;
+    out.push([curr[0] + (bx / bl) * dist, curr[1] + (by / bl) * dist]);
   }
 
   if (closed && out.length > 0) {
@@ -929,13 +946,26 @@ export function runCamPipeline(
     let minZ = 0;
     for (let i = 0; i < cl.data.length; i++) if (cl.data[i] < minZ) minZ = cl.data[i];
 
+    const dxGrid = cl.size_x_mm / Math.max(1, cl.width - 1);
     const stepdown = Math.max(0.5, cfg.roughStepdown);
     const stepover = Math.max(1.0, cfg.roughTool.diameter_mm * (cfg.roughStepoverPct / 100));
-    const sampleStep = Math.max(1.0, Math.min(3.0, cfg.roughTool.diameter_mm * 0.4));
+    const sampleStep = Math.max(0.3, Math.min(dxGrid, cfg.roughTool.diameter_mm * 0.3, 1.5));
     const levels = Math.max(1, Math.ceil(-minZ / stepdown));
     const margin = Math.min(stock.width_mm * 0.25, cfg.roughTool.diameter_mm * 0.5);
     const x0 = margin, x1 = stock.width_mm - margin;
     const y0 = margin, y1 = stock.height_mm - margin;
+
+    const maxClAlongX = (xa: number, xb: number, y: number): number => {
+      const step = Math.max(0.1, Math.min(0.5, dxGrid * 0.5));
+      const nSeg = Math.max(1, Math.ceil(Math.abs(xb - xa) / step));
+      let hi = -Infinity;
+      for (let s = 0; s <= nSeg; s++) {
+        const rx = xa + ((xb - xa) * s) / nSeg;
+        const v = sampleHfConservative(cl, rx, y);
+        if (v > hi) hi = v;
+      }
+      return hi;
+    };
 
     const moves: ToolpathMove[] = [];
     for (let lvl = 1; lvl <= levels; lvl++) {
@@ -947,6 +977,7 @@ export function runCamPipeline(
         const n = Math.max(2, Math.ceil((x1 - x0) / sampleStep));
         let inCut = false;
         let lastX = rev ? x1 : x0;
+        let lastZ = stock.safe_z_mm;
         for (let i = 0; i <= n; i++) {
           const frac = i / n;
           const x = rev ? x1 - frac * (x1 - x0) : x0 + frac * (x1 - x0);
@@ -954,34 +985,51 @@ export function runCamPipeline(
           if (sz < prevLevel - 0.05) {
             const tz = Math.max(zLevel, sz);
             if (!inCut) {
-              // Surface-checked 15° linear ramp entry (clamped against drop-cutter surface at every step so ramps NEVER gouge walls!)
+              // Find longest strictly wall-clear ramp interval [x, clearEndX] where cl(rx, y) <= tz everywhere!
               const rampDir = rev ? -1 : 1;
-              const rampDist = Math.min(10, Math.max(2.5, Math.abs(tz - prevLevel) / Math.tan((15 * Math.PI) / 180)));
-              const rampEndX = Math.min(x1, Math.max(x0, x + rampDir * rampDist));
+              const maxRampDist = Math.min(10, Math.max(2.5, Math.abs(tz - prevLevel) / Math.tan((15 * Math.PI) / 180)));
+              const probeStep = Math.max(0.05, Math.min(0.25, dxGrid * 0.25));
+              const probeN = Math.max(1, Math.ceil(maxRampDist / probeStep));
+              let clearEndX = x;
+              for (let ps = 1; ps <= probeN; ps++) {
+                const d = Math.min(maxRampDist, ps * probeStep);
+                const rx = x + rampDir * d;
+                if (rx < x0 || rx > x1) break;
+                if (sampleHfConservative(cl, rx, y) <= tz + 1e-5) {
+                  clearEndX = rx;
+                } else {
+                  break;
+                }
+              }
+
               moves.push({ kind: 'rapid', x, y, z: stock.safe_z_mm, feed_mm_min: cfg.roughFeed });
               moves.push({ kind: 'rapid', x, y, z: prevLevel + 1.0, feed_mm_min: cfg.roughFeed });
-              const rampSteps = 6;
-              let reachedX = x;
-              for (let rs = 1; rs <= rampSteps; rs++) {
-                const rf = rs / rampSteps;
-                const rx = x + (rampEndX - x) * rf;
-                const idealRz = prevLevel + 1.0 + (tz - (prevLevel + 1.0)) * rf;
-                const safeRz = Math.max(idealRz, sampleHfConservative(cl, rx, y));
-                moves.push({ kind: 'plunge', x: rx, y, z: safeRz, feed_mm_min: cfg.roughPlunge });
-                reachedX = rx;
-              }
-              // Return cleanly along the checked path to `x` without gouging any intermediate raised feature
-              for (let rs = rampSteps - 1; rs >= 0; rs--) {
-                const rf = rs / rampSteps;
-                const rx = x + (reachedX - x) * rf;
-                const safeRz = Math.max(tz, sampleHfConservative(cl, rx, y));
-                moves.push({ kind: 'cut', x: rx, y, z: safeRz, feed_mm_min: cfg.roughFeed });
+              if (Math.abs(clearEndX - x) >= 0.25) {
+                // Continuous ramp along strictly clear interval [x, clearEndX]: z >= tz >= cl at EVERY point!
+                moves.push({ kind: 'plunge', x: clearEndX, y, z: tz, feed_mm_min: cfg.roughPlunge });
+                moves.push({ kind: 'cut', x, y, z: tz, feed_mm_min: cfg.roughFeed });
+              } else {
+                // Narrow slot: safe vertical plunge at x (zero horizontal wall contact)
+                moves.push({ kind: 'plunge', x, y, z: tz, feed_mm_min: cfg.roughPlunge });
               }
               inCut = true;
+              lastX = x;
+              lastZ = tz;
             } else {
-              moves.push({ kind: 'cut', x, y, z: tz, feed_mm_min: cfg.roughFeed });
+              // Step-safe horizontal move: never cut diagonally through a wall corner between lastX and x!
+              const segClearZ = Math.max(lastZ, tz, maxClAlongX(lastX, x, y));
+              if (segClearZ > lastZ + 1e-4) {
+                moves.push({ kind: 'cut', x: lastX, y, z: segClearZ, feed_mm_min: cfg.roughFeed });
+              }
+              if (Math.abs(x - lastX) > 1e-6 || Math.abs(segClearZ - tz) <= 1e-4) {
+                moves.push({ kind: 'cut', x, y, z: segClearZ, feed_mm_min: cfg.roughFeed });
+              }
+              if (tz < segClearZ - 1e-4) {
+                moves.push({ kind: 'plunge', x, y, z: tz, feed_mm_min: cfg.roughPlunge });
+              }
+              lastX = x;
+              lastZ = tz;
             }
-            lastX = x;
           } else if (inCut) {
             moves.push({ kind: 'retract', x: lastX, y, z: stock.safe_z_mm, feed_mm_min: cfg.roughFeed });
             inCut = false;
