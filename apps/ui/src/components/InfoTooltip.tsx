@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useLayoutEffect, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { HelpCircle } from 'lucide-react';
 
 export type TooltipTopic =
@@ -113,7 +114,53 @@ const TOPICS: Record<TooltipTopic, { title: string; body: string; svg: React.Rea
 
 export const InfoTooltip: React.FC<{ topic: TooltipTopic }> = ({ topic }) => {
   const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const info = TOPICS[topic];
+
+  const updatePosition = () => {
+    const btn = btnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    const tipWidth = tipRef.current?.offsetWidth ?? 240;
+    const tipHeight = tipRef.current?.offsetHeight ?? 140;
+    const pad = 12;
+
+    let left = rect.right + 10;
+    if (left + tipWidth > window.innerWidth - pad) {
+      left = Math.max(pad, rect.left - tipWidth - 10);
+    }
+
+    let top = rect.top + rect.height / 2 - tipHeight / 2;
+    top = Math.max(pad, Math.min(window.innerHeight - tipHeight - pad, top));
+
+    setPos({ top, left });
+  };
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    updatePosition();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onReposition = () => updatePosition();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('scroll', onReposition, true);
+    window.addEventListener('resize', onReposition);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('scroll', onReposition, true);
+      window.removeEventListener('resize', onReposition);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
 
   return (
     <span
@@ -122,20 +169,34 @@ export const InfoTooltip: React.FC<{ topic: TooltipTopic }> = ({ topic }) => {
       onMouseLeave={() => setOpen(false)}
     >
       <button
+        ref={btnRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
+        onFocus={() => setOpen(true)}
+        onBlur={() => setOpen(false)}
         className="text-slate-400 hover:text-amber-400 transition-colors focus:outline-none"
         aria-label={info.title}
       >
         <HelpCircle className="w-3.5 h-3.5" />
       </button>
-      {open && (
-        <div className="absolute left-5 top-1/2 -translate-y-1/2 z-50 w-60 p-2.5 rounded-lg bg-slate-900/95 border border-slate-700 shadow-2xl pointer-events-none">
-          <div className="text-xs font-semibold text-amber-300 mb-1.5">{info.title}</div>
-          {info.svg}
-          <p className="text-[11px] leading-snug text-slate-300 mt-1.5">{info.body}</p>
-        </div>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={tipRef}
+            role="tooltip"
+            style={
+              pos
+                ? { top: `${pos.top}px`, left: `${pos.left}px` }
+                : { top: '-9999px', left: '-9999px' }
+            }
+            className="fixed z-[9999] w-60 p-2.5 rounded-lg bg-slate-900/95 border border-slate-700 shadow-2xl pointer-events-none"
+          >
+            <div className="text-xs font-semibold text-amber-300 mb-1.5">{info.title}</div>
+            {info.svg}
+            <p className="text-[11px] leading-snug text-slate-300 mt-1.5">{info.body}</p>
+          </div>,
+          document.body
+        )}
     </span>
   );
 };
