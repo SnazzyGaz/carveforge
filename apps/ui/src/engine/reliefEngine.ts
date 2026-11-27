@@ -408,25 +408,31 @@ export function composeReliefStack(
     const lw = layer.width;
     const lh = layer.height;
     const lraw = layer.raw;
-    // Mean of the artwork's border pixels (used in 'match_art' mode so letterboxing matches the artwork's edge).
-    let borderSum = 0;
-    let borderN = 0;
+    // 5th-percentile border floor (used in 'match_art' / "Carve Whole Board" mode):
+    // When foreground parts of a 16-bit relief (e.g. hair, shoulders, robes) touch the image edges,
+    // a naive mean is pulled up into mid-grey and creates a raised step/shelf around the artwork.
+    // The 5th percentile finds the artwork's true background floor (0.0 for dark-background reliefs,
+    // 1.0 for solid white-framed stamps) while ignoring isolated stray noise pixels!
+    const borderN = lw * 2 + Math.max(0, lh - 2) * 2;
+    const borderVals = new Float32Array(borderN);
+    let bp = 0;
     for (let i = 0; i < lw; i++) {
-      borderSum += lraw[i] + lraw[(lh - 1) * lw + i];
-      borderN += 2;
+      borderVals[bp++] = lraw[i];
+      borderVals[bp++] = lraw[(lh - 1) * lw + i];
     }
     for (let j = 1; j < lh - 1; j++) {
-      borderSum += lraw[j * lw] + lraw[j * lw + lw - 1];
-      borderN += 2;
+      borderVals[bp++] = lraw[j * lw];
+      borderVals[bp++] = lraw[j * lw + lw - 1];
     }
-    const borderMean = borderN ? borderSum / borderN : 0;
+    borderVals.sort();
+    const borderFloor = borderN ? borderVals[Math.floor((borderN - 1) * 0.05)] : 0;
 
     if (!hasBase) {
       baseX0 = x0;
       baseY0 = y0;
       baseX1 = x0 + fitFracX;
       baseY1 = y0 + fitFracY;
-      const bVal = layer.invert ? 1 - borderMean : borderMean;
+      const bVal = layer.invert ? 1 - borderFloor : borderFloor;
       baseBorderPost = Math.min(1, Math.max(0, bVal * layer.weight));
     }
 
@@ -454,7 +460,7 @@ export function composeReliefStack(
           if (outsideMode === 'flush_top') {
             isUntouchedTop = true;
           } else {
-            rawVal = borderMean;
+            rawVal = borderFloor;
           }
         } else {
           const uNorm = layer.flipX ? 1 - lxNorm : lxNorm;

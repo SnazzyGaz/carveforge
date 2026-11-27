@@ -78,6 +78,19 @@ describe('relief letterboxing (true aspect on a square board)', () => {
     expect(at(hf, 0.5, 0.5)).not.toBeCloseTo(at(hf, 0.5, 0.05), 1); // the centre block still differs
   });
 
+  it('meets a dark-background relief at exact Z=-depth in match_art mode even when foreground touches edges', () => {
+    // 2:1 relief with true 0.0 background, but raised foreground (0.7) touches 60% of the image perimeter
+    const width = 80, height = 40;
+    const raw = new Float32Array(width * height).fill(0);
+    for (let y = 0; y < height; y++) {
+      for (let x = 16; x < 64; x++) raw[y * width + x] = 0.7;
+    }
+    const hf = composeReliefStack([wideLayer({ raw })], { ...mods, outside_mode: 'match_art' }, 100, 100, 128);
+    // Surrounding carved board must meet the 0.0 background at exact -10 mm with ZERO step shelf!
+    expect(at(hf, 0.5, 0.05)).toBeCloseTo(-10, 3);
+    expect(at(hf, 0.08, 0.5)).toBeCloseTo(-10, 3);
+  });
+
   it('an overlay layer leaves the base untouched outside its artwork', () => {
     const base = wideLayer({ naturalWidth: 100, naturalHeight: 100, raw: new Float32Array(80 * 40).fill(0.5) });
     const alone = composeReliefStack([base], mods, 100, 100, 128);

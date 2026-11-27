@@ -1358,10 +1358,11 @@ export default function App() {
       };
       setLayers((prev) => (replaceBase ? [newLayer] : [...prev, newLayer]));
 
-      // Preserve 100% of 16-bit/32-bit detail (zero smoothing); use 1 pass only for 8-bit images
+      // Preserve 100% of 16-bit/32-bit detail (zero smoothing & zero black-clip); use gentle cleanup only for 8-bit images
       setModifiers((m) => ({
         ...m,
         smooth_iterations: decoded.bitDepth >= 16 ? 0 : 1,
+        black_clip: decoded.bitDepth >= 16 ? 0 : 0.03,
         preserve_aspect: true,
       }));
 
