@@ -87,7 +87,7 @@ cargo run --release -p cnc-daemon
 >
 > What "pass" means: no cut more than 0.02 mm below the design (0.05 mm sideways at walls, plus half the design grid), no rapid into material, no cutting deeper than the flutes, no clamp hits, and no moves it can't verify. Leftover material (areas a bit can't reach) is reported but does not fail a job.
 >
-> **Golden corpus:** `cd apps/ui && npm run verify:corpus` builds `cnc-verify` and grades all 27 test cases (letters with holes, stars, open strokes, V-carves, pockets, profiles, reliefs with steep walls, rest machining, 5 end-to-end Start-gate packages, and clamp/perimeter failure cases) against exact design geometry. Add a case for every bug you find.
+> **Golden corpus:** `cd apps/ui && npm run verify:corpus` builds `cnc-verify` and grades all 30 test cases (letters with holes, stars, open strokes, V-carves, pockets, profiles, reliefs with steep walls, rest machining with clear floor, 1024px detail grid, wide artwork letterboxing, 5 end-to-end Start-gate packages, and clamp/perimeter failure cases) against exact design geometry. Add a case for every bug you find.
 >
 > **Streaming:** jobs use GRBL character counting (128-byte RX buffer, as in grbl's `stream.py`). If GRBL rejects a line mid-job, the daemon stops sending and feed-holds, because later lines are already buffered.
 >

@@ -29,10 +29,30 @@ export interface Tool {
   carbide: boolean;
 }
 
+export interface WoodShaderProfile {
+  /** Early-wood base hex colour */
+  a: string;
+  /** Late-wood growth-ring hex colour */
+  b: string;
+  /** Vessel / pore hex colour */
+  p: string;
+  /** Growth-ring spacing in mm */
+  ring: number;
+  /** 1 = ring-porous (e.g. Oak), 0 = diffuse-porous (Walnut, Maple, Cherry) */
+  porous: 0 | 1;
+  /** Figure / chatoyance variation strength */
+  fig: number;
+  /** Pore visibility & micro-bump strength */
+  pore: number;
+  satinCoat?: number;
+  satinGloss?: number;
+  satinSheen?: number;
+}
+
 export interface MaterialPreset {
   id: string;
   name: string;
-  category: 'Wood' | 'Plastic' | 'Metal';
+  category: 'Wood' | 'Plastic' | 'Metal' | 'Foam';
   color_hex: string;
   grain_hex: string;
   roughness: number;
@@ -41,6 +61,8 @@ export interface MaterialPreset {
   base_chipload_mm: number;
   specific_energy_n_mm2: number;
   max_doc_ratio: number;
+  /** Optional 3D volumetric log-grain shader profile (ported from Relief Forge Lab) */
+  woodShader?: WoodShaderProfile;
 }
 
 export interface MachineProfile {
@@ -155,6 +177,50 @@ export interface ReliefModifiers {
   dome_dish_mm: number;
   /** Untouched raised wood border around the relief (e.g. 20mm for a framed plaque) */
   board_margin_mm: number;
+  /** Scales the artwork cleanly inside the board (40..100%, default 100) without mutating board size */
+  design_scale_pct?: number;
+  /** Keeps the artwork's natural aspect ratio inside any rectangular board (default true) */
+  preserve_aspect?: boolean;
+  /**
+   * How non-design wood outside a scaled or letterboxed relief is treated:
+   * - 'flush_top' (default): untouched flat board top at Z = 0 (flush with the design's highest point)
+   * - 'match_art': mills surrounding wood down to match the artwork's own border height
+   */
+  outside_mode?: 'flush_top' | 'match_art';
+}
+
+/**
+ * Fits an SVG's natural aspect ratio centered inside the stock minus margin so dropping a sign
+ * onto a real rectangular board never stretches the letters or mutates the user's board dimensions.
+ */
+export function computeSvgBoardRect(
+  doc: Pick<SvgVectorDocument, 'naturalWidth' | 'naturalHeight'>,
+  stockW: number,
+  stockH: number,
+  marginMm: number,
+): { ox: number; oy: number; iw: number; ih: number } {
+  const m = Math.max(0, Math.min(marginMm, Math.min(stockW, stockH) * 0.35));
+  const availW = Math.max(10, stockW - m * 2);
+  const availH = Math.max(10, stockH - m * 2);
+  const ratio =
+    doc.naturalWidth > 0 && doc.naturalHeight > 0
+      ? doc.naturalWidth / doc.naturalHeight
+      : availW / availH;
+  let iw = availW;
+  let ih = availH;
+  if (availW / availH > ratio) {
+    ih = availH;
+    iw = Math.max(10, ih * ratio);
+  } else {
+    iw = availW;
+    ih = Math.max(10, iw / ratio);
+  }
+  return {
+    ox: m + (availW - iw) * 0.5,
+    oy: m + (availH - ih) * 0.5,
+    iw,
+    ih,
+  };
 }
 
 export interface FeedRecommendation {
@@ -271,7 +337,7 @@ export const DEFAULT_TOOLS: Tool[] = [
   {
     id: 'tbn-r0.5',
     tool_number: 4,
-    name: 'R0.5mm Tapered Ball Nose (5.2° — Relief Master)',
+    name: 'R0.5mm Tapered Ball Nose (5.2°) — Relief Master',
     kind: { kind: 'tapered_ball_nose', tip_radius_mm: 0.5, side_angle_deg: 5.2 },
     diameter_mm: 6.35,
     flute_length_mm: 30,
@@ -282,7 +348,7 @@ export const DEFAULT_TOOLS: Tool[] = [
   {
     id: 'tbn-r0.25',
     tool_number: 5,
-    name: 'R0.25mm Micro Tapered Ball Nose (6.2° — Fine)',
+    name: 'R0.25mm Micro Tapered Ball Nose (6.2°) — Fine',
     kind: { kind: 'tapered_ball_nose', tip_radius_mm: 0.25, side_angle_deg: 6.2 },
     diameter_mm: 3.175,
     flute_length_mm: 15,
@@ -308,40 +374,326 @@ export const DEFAULT_MATERIALS: MaterialPreset[] = [
     id: 'walnut',
     name: 'Black Walnut (Hardwood)',
     category: 'Wood',
-    color_hex: '#694327',
-    grain_hex: '#3b2313',
-    roughness: 0.72,
-    metalness: 0.04,
+    color_hex: '#6f4a2e',
+    grain_hex: '#3e2411',
+    roughness: 0.62,
+    metalness: 0.0,
     surface_speed_m_min: 320,
     base_chipload_mm: 0.08,
     specific_energy_n_mm2: 55,
     max_doc_ratio: 0.5,
+    woodShader: {
+      a: '#6f4a2e',
+      b: '#462914',
+      p: '#24120a',
+      ring: 3.0,
+      porous: 0,
+      fig: 1.0,
+      pore: 0.45,
+      satinCoat: 0.42,
+      satinGloss: 0.72,
+      satinSheen: 0.12,
+    },
   },
   {
     id: 'maple',
     name: 'Hard Maple (Hardwood)',
     category: 'Wood',
-    color_hex: '#d9b98c',
-    grain_hex: '#b38b59',
-    roughness: 0.68,
-    metalness: 0.04,
+    color_hex: '#e8d2aa',
+    grain_hex: '#c49d6a',
+    roughness: 0.65,
+    metalness: 0.0,
     surface_speed_m_min: 300,
     base_chipload_mm: 0.075,
     specific_energy_n_mm2: 65,
     max_doc_ratio: 0.45,
+    woodShader: {
+      a: '#e8d2aa',
+      b: '#d2ad7c',
+      p: '#b08758',
+      ring: 2.2,
+      porous: 0,
+      fig: 0.6,
+      pore: 0.25,
+      satinCoat: 0.35,
+      satinGloss: 0.68,
+      satinSheen: 0.1,
+    },
   },
   {
     id: 'cherry',
     name: 'American Cherry',
     category: 'Wood',
-    color_hex: '#9e5034',
+    color_hex: '#a8603a',
     grain_hex: '#692d19',
-    roughness: 0.66,
-    metalness: 0.05,
+    roughness: 0.6,
+    metalness: 0.0,
     surface_speed_m_min: 340,
     base_chipload_mm: 0.085,
     specific_energy_n_mm2: 50,
     max_doc_ratio: 0.55,
+    woodShader: {
+      a: '#a8603a',
+      b: '#7c3b1f',
+      p: '#4a2210',
+      ring: 2.5,
+      porous: 0,
+      fig: 0.9,
+      pore: 0.35,
+      satinCoat: 0.35,
+      satinGloss: 0.72,
+      satinSheen: 0.1,
+    },
+  },
+  {
+    id: 'oak',
+    name: 'Red Oak (Hardwood)',
+    category: 'Wood',
+    color_hex: '#d6b083',
+    grain_hex: '#8a5d32',
+    roughness: 0.72,
+    metalness: 0.0,
+    surface_speed_m_min: 290,
+    base_chipload_mm: 0.075,
+    specific_energy_n_mm2: 68,
+    max_doc_ratio: 0.45,
+    woodShader: {
+      a: '#d6b083',
+      b: '#9a6a3a',
+      p: '#6a4524',
+      ring: 3.4,
+      porous: 1,
+      fig: 0.85,
+      pore: 0.78,
+      satinCoat: 0.4,
+      satinGloss: 0.68,
+      satinSheen: 0.12,
+    },
+  },
+  {
+    id: 'sapele',
+    name: 'Sapele Mahogany',
+    category: 'Wood',
+    color_hex: '#8c452b',
+    grain_hex: '#522112',
+    roughness: 0.58,
+    metalness: 0.0,
+    surface_speed_m_min: 310,
+    base_chipload_mm: 0.08,
+    specific_energy_n_mm2: 58,
+    max_doc_ratio: 0.5,
+    woodShader: {
+      a: '#8c452b',
+      b: '#5c2615',
+      p: '#3a160a',
+      ring: 1.6,
+      porous: 0,
+      fig: 1.3,
+      pore: 0.4,
+      satinCoat: 0.38,
+      satinGloss: 0.72,
+      satinSheen: 0.12,
+    },
+  },
+  {
+    id: 'pine',
+    name: 'Eastern White Pine (Softwood)',
+    category: 'Wood',
+    color_hex: '#efd9a8',
+    grain_hex: '#c98c44',
+    roughness: 0.72,
+    metalness: 0.0,
+    surface_speed_m_min: 420,
+    base_chipload_mm: 0.11,
+    specific_energy_n_mm2: 28,
+    max_doc_ratio: 0.75,
+    woodShader: {
+      a: '#efd9a8',
+      b: '#c98c44',
+      p: '#a36b2c',
+      ring: 4.6,
+      porous: 0,
+      fig: 0.55,
+      pore: 0.14,
+      satinCoat: 0.32,
+      satinGloss: 0.66,
+      satinSheen: 0.08,
+    },
+  },
+  {
+    id: 'cedar',
+    name: 'Western Red Cedar (Softwood)',
+    category: 'Wood',
+    color_hex: '#c67b54',
+    grain_hex: '#854328',
+    roughness: 0.74,
+    metalness: 0.0,
+    surface_speed_m_min: 400,
+    base_chipload_mm: 0.1,
+    specific_energy_n_mm2: 26,
+    max_doc_ratio: 0.75,
+    woodShader: {
+      a: '#c67b54',
+      b: '#854328',
+      p: '#562916',
+      ring: 3.8,
+      porous: 0,
+      fig: 0.75,
+      pore: 0.22,
+      satinCoat: 0.3,
+      satinGloss: 0.64,
+      satinSheen: 0.08,
+    },
+  },
+  {
+    id: 'basswood',
+    name: 'Basswood / Lime (Carving)',
+    category: 'Wood',
+    color_hex: '#f0e2c4',
+    grain_hex: '#dcc39a',
+    roughness: 0.76,
+    metalness: 0.0,
+    surface_speed_m_min: 380,
+    base_chipload_mm: 0.095,
+    specific_energy_n_mm2: 32,
+    max_doc_ratio: 0.65,
+    woodShader: {
+      a: '#f0e2c4',
+      b: '#dcc39a',
+      p: '#bfa379',
+      ring: 2.0,
+      porous: 0,
+      fig: 0.35,
+      pore: 0.12,
+      satinCoat: 0.28,
+      satinGloss: 0.62,
+      satinSheen: 0.06,
+    },
+  },
+  {
+    id: 'ash',
+    name: 'White Ash (Hardwood)',
+    category: 'Wood',
+    color_hex: '#e3cfa8',
+    grain_hex: '#a58558',
+    roughness: 0.7,
+    metalness: 0.0,
+    surface_speed_m_min: 295,
+    base_chipload_mm: 0.075,
+    specific_energy_n_mm2: 66,
+    max_doc_ratio: 0.45,
+    woodShader: {
+      a: '#e3cfa8',
+      b: '#a58558',
+      p: '#765934',
+      ring: 3.6,
+      porous: 1,
+      fig: 0.85,
+      pore: 0.72,
+      satinCoat: 0.38,
+      satinGloss: 0.68,
+      satinSheen: 0.1,
+    },
+  },
+  {
+    id: 'teak',
+    name: 'Burmese Teak (Hardwood)',
+    category: 'Wood',
+    color_hex: '#a7743f',
+    grain_hex: '#633d1b',
+    roughness: 0.54,
+    metalness: 0.0,
+    surface_speed_m_min: 280,
+    base_chipload_mm: 0.07,
+    specific_energy_n_mm2: 64,
+    max_doc_ratio: 0.45,
+    woodShader: {
+      a: '#a7743f',
+      b: '#633d1b',
+      p: '#3b220d',
+      ring: 2.8,
+      porous: 1,
+      fig: 0.95,
+      pore: 0.52,
+      satinCoat: 0.45,
+      satinGloss: 0.74,
+      satinSheen: 0.14,
+    },
+  },
+  {
+    id: 'purpleheart',
+    name: 'Purpleheart (Exotic)',
+    category: 'Wood',
+    color_hex: '#7a3a5c',
+    grain_hex: '#4b1d38',
+    roughness: 0.56,
+    metalness: 0.0,
+    surface_speed_m_min: 250,
+    base_chipload_mm: 0.06,
+    specific_energy_n_mm2: 82,
+    max_doc_ratio: 0.35,
+    woodShader: {
+      a: '#7a3a5c',
+      b: '#4b1d38',
+      p: '#2c0e21',
+      ring: 2.3,
+      porous: 0,
+      fig: 0.85,
+      pore: 0.38,
+      satinCoat: 0.44,
+      satinGloss: 0.74,
+      satinSheen: 0.12,
+    },
+  },
+  {
+    id: 'ebony',
+    name: 'Ebony (Exotic Hardwood)',
+    category: 'Wood',
+    color_hex: '#3a3029',
+    grain_hex: '#181210',
+    roughness: 0.48,
+    metalness: 0.0,
+    surface_speed_m_min: 240,
+    base_chipload_mm: 0.055,
+    specific_energy_n_mm2: 85,
+    max_doc_ratio: 0.35,
+    woodShader: {
+      a: '#3a3029',
+      b: '#181210',
+      p: '#0a0807',
+      ring: 1.4,
+      porous: 0,
+      fig: 0.7,
+      pore: 0.3,
+      satinCoat: 0.5,
+      satinGloss: 0.78,
+      satinSheen: 0.12,
+    },
+  },
+  {
+    id: 'birch-ply',
+    name: 'Baltic Birch Plywood',
+    category: 'Wood',
+    color_hex: '#dfc79d',
+    grain_hex: '#b89968',
+    roughness: 0.72,
+    metalness: 0.0,
+    surface_speed_m_min: 350,
+    base_chipload_mm: 0.09,
+    specific_energy_n_mm2: 45,
+    max_doc_ratio: 0.6,
+    woodShader: {
+      a: '#dfc79d',
+      b: '#c29f6e',
+      p: '#9e7c50',
+      ring: 2.8,
+      porous: 0,
+      fig: 0.5,
+      pore: 0.2,
+      satinCoat: 0.3,
+      satinGloss: 0.65,
+      satinSheen: 0.08,
+    },
   },
   {
     id: 'mdf',
@@ -370,6 +722,32 @@ export const DEFAULT_MATERIALS: MaterialPreset[] = [
     max_doc_ratio: 0.35,
   },
   {
+    id: 'hdpe',
+    name: 'HDPE / StarBoard',
+    category: 'Plastic',
+    color_hex: '#e2e4e8',
+    grain_hex: '#c4c8cf',
+    roughness: 0.42,
+    metalness: 0.02,
+    surface_speed_m_min: 280,
+    base_chipload_mm: 0.09,
+    specific_energy_n_mm2: 45,
+    max_doc_ratio: 0.55,
+  },
+  {
+    id: 'delrin',
+    name: 'Delrin / Acetal (POM)',
+    category: 'Plastic',
+    color_hex: '#2b2d31',
+    grain_hex: '#1c1e22',
+    roughness: 0.3,
+    metalness: 0.06,
+    surface_speed_m_min: 250,
+    base_chipload_mm: 0.07,
+    specific_energy_n_mm2: 65,
+    max_doc_ratio: 0.45,
+  },
+  {
     id: 'aluminum-6061',
     name: '6061-T6 Aluminum',
     category: 'Metal',
@@ -394,6 +772,32 @@ export const DEFAULT_MATERIALS: MaterialPreset[] = [
     base_chipload_mm: 0.03,
     specific_energy_n_mm2: 900,
     max_doc_ratio: 0.18,
+  },
+  {
+    id: 'hdu-foam',
+    name: 'HDU Sign Foam (15 lb)',
+    category: 'Foam',
+    color_hex: '#d9c598',
+    grain_hex: '#c4ae7d',
+    roughness: 0.92,
+    metalness: 0.0,
+    surface_speed_m_min: 450,
+    base_chipload_mm: 0.14,
+    specific_energy_n_mm2: 15,
+    max_doc_ratio: 1.0,
+  },
+  {
+    id: 'machinable-wax',
+    name: 'Machinable Carving Wax',
+    category: 'Foam',
+    color_hex: '#3b7ea1',
+    grain_hex: '#2b617d',
+    roughness: 0.38,
+    metalness: 0.04,
+    surface_speed_m_min: 320,
+    base_chipload_mm: 0.1,
+    specific_energy_n_mm2: 20,
+    max_doc_ratio: 0.85,
   },
 ];
 

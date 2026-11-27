@@ -4,7 +4,7 @@
  * derived from the design itself — the relief surface and the SVG shapes with each operation's depth — never from the
  * generator's own toolpaths.
  */
-import type { Heightfield, Stock, Toolpath, ClampZone, Tool } from './types';
+import { computeSvgBoardRect, type Heightfield, type Stock, type Toolpath, type ClampZone, type Tool } from './types';
 import type { CamPipelineConfig } from './camEngine';
 import { regionFromSvg, pointInRegion, makeBoundaryDistance } from './svgToolpaths';
 
@@ -39,11 +39,22 @@ export interface VerifyFinding {
 export interface VerifyReport {
   passed: boolean;
   gcode_sha256: string;
+  cell_mm?: number;
+  moves?: number;
+  cutting_length_mm?: number;
   summary: string;
   max_gouge_mm: number;
   max_leftover_mm: number;
   leftover_area_mm2: number;
   findings: VerifyFinding[];
+  carved_surface?: VerifyGrid | null;
+}
+
+export function decodeF32Base64(b64: string): Float32Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
 }
 
 function sampleRelief(hf: Heightfield, x: number, y: number): number {
@@ -96,9 +107,8 @@ export async function buildVerifyJob(args: {
   let svgAllowed: ((x: number, y: number) => number) | null = null;
   if (svgOn && cfg.svgDoc && cfg.svgCarve && cfg.svgTool) {
     const doc = cfg.svgDoc, sc = cfg.svgCarve, tool = cfg.svgTool;
-    const m = Math.max(0, Math.min(sc.marginMm, Math.min(W, H) * 0.35));
-    const iw = Math.max(10, W - m * 2), ih = Math.max(10, H - m * 2);
-    const toBoard = (nx: number, ny: number): [number, number] => [m + nx * iw, m + ny * ih];
+    const { ox, oy, iw, ih } = computeSvgBoardRect(doc, W, H, sc.marginMm);
+    const toBoard = (nx: number, ny: number): [number, number] => [ox + nx * iw, oy + ny * ih];
     const pxMm = Math.max(iw / Math.max(1, doc.maskWidth - 1), ih / Math.max(1, doc.maskHeight - 1));
     const depth = Math.max(0.5, Math.min(sc.cutDepthMm, stock.thickness_mm));
     const { region, open } = regionFromSvg(doc, toBoard, pxMm);

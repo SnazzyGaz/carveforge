@@ -358,6 +358,8 @@ async fn main() {
         .route("/api/machine/stream", post(start_stream))
         // Verify packages carry design grids (compact base64 floats); only this route accepts large bodies.
         .route("/api/verify", post(verify_job).layer(DefaultBodyLimit::max(96 * 1024 * 1024)))
+        // Pure-G-code HQ/Ultra 3D preview simulation (never touches the Start-gate verified cache!)
+        .route("/api/preview/simulate", post(preview_simulate).layer(DefaultBodyLimit::max(96 * 1024 * 1024)))
         .route("/ws/machine", get(ws_handler))
         .layer(cors)
         .with_state(state);
@@ -1303,6 +1305,25 @@ async fn machine_command(
     let snapshot = st.clone();
     let _ = state.tx.send(snapshot.clone());
     Ok(Json(snapshot))
+}
+
+/// Runs a pure-G-code material-removal simulation for high-resolution 3D previewing.
+/// Deliberately does NOT insert anything into `state.verified` so preview calls can never bypass the Start gate.
+async fn preview_simulate(
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    Json(mut job): Json<cnc_verify::VerifyJob>,
+) -> Result<Json<cnc_verify::VerifyReport>, (StatusCode, String)> {
+    require_auth(&headers, &state)?;
+    cnc_verify::validate(&job).map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid preview job: {}", e)))?;
+    if job.return_surface_max_dim.is_none() {
+        job.return_surface_max_dim = Some(1024);
+    }
+    let _permit = state.verify_slot.lock().await;
+    let report = tokio::task::spawn_blocking(move || cnc_verify::simulate_preview(&job))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("preview simulator crashed: {}", e)))?;
+    Ok(Json(report))
 }
 
 /// Runs the independent checker on a job package and remembers the result for the Start gate.

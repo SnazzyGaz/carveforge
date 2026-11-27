@@ -40,6 +40,6 @@ jobs:
         working-directory: apps/ui
         run: npm test && npm run build
 
-      - name: Golden G-code verification corpus (27 cases)
+      - name: Golden G-code verification corpus (30 cases)
         working-directory: apps/ui
         run: npm run verify:corpus

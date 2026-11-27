@@ -212,6 +212,7 @@ name = "cnc-verify"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",

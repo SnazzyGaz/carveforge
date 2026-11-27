@@ -301,6 +301,20 @@ const appCases: AppCase[] = [
   svgApp('app-O-pocket', O, 'pocket', tool('flat-3.175'), 3),
   svgApp('app-star-vcarve', STAR, 'v_carve', tool('vbit-60'), 6),
   svgApp('app-C-profile-outside', C_SHAPE, 'profile_outside', tool('flat-3.175'), 6),
+  {
+    name: 'app-medallion-rest-clear-floor', stock: stockOf(80, 80),
+    relief: (x: number, y: number) => { const d = Math.hypot(x - 40, y - 40); return d < 22 ? -6 * (d / 22) ** 2 : -6; },
+    cfg: { ...baseCfg(tool('flat-6.35')), enableRoughing: true, enableFinishing: true, enableRestMachining: true, restClearFlatFloor: true, restThresholdMm: 0.15 },
+  },
+  { name: 'app-dome-grid-1024', stock: stockOf(60, 60), relief: dome(60, 60), cfg: { ...baseCfg(tool('flat-6.35')), enableRoughing: true, enableFinishing: true, productionGridMax: 1024 } },
+  (() => {
+    // Wide artwork (2:1) on a square board: the app letterboxes it, and the checker must be told the same placement.
+    const c = svgApp('app-wide-svg-true-aspect', E_LETTER, 'v_carve', tool('vbit-60'), 6);
+    const doc = (c.cfg as { svgDoc: { naturalWidth: number; naturalHeight: number } }).svgDoc;
+    doc.naturalWidth = 200;
+    doc.naturalHeight = 100;
+    return c;
+  })(),
   { name: 'app-dome-rough-finish-cutout', stock: stockOf(60, 60), relief: dome(60, 60), cfg: { ...baseCfg(tool('flat-6.35')), enableRoughing: true, enableFinishing: true, enableProfileCutout: true, tabCount: 4 } },
 ];
 async function runAppCases() {

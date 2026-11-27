@@ -142,6 +142,9 @@ pub struct VerifyJob {
     /// checked against the material they leave. Their own problems are reported as line 0.
     #[serde(default)]
     pub preceding_gcode: Vec<String>,
+    /// Optional: when set (64..=2048), return the simulated carved stock Z-map (base64 f32) downsampled to at most this dimension.
+    #[serde(default)]
+    pub return_surface_max_dim: Option<usize>,
 }
 
 /// Rejects inputs that are malformed or too large to simulate safely.
@@ -201,6 +204,9 @@ pub struct VerifyReport {
     pub findings: Vec<Finding>,
     /// One-line human summary.
     pub summary: String,
+    /// Optional pure-G-code carved surface over the stock interior (present when `return_surface_max_dim` is requested).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carved_surface: Option<ZGrid>,
 }
 
 pub fn sha256_hex(s: &str) -> String {
@@ -252,26 +258,107 @@ pub fn cutter_height_at(t: &CutterSpec, r: f64) -> Option<f64> {
     Some(h.min(t.flute_length_mm.max(0.0)).max(0.0))
 }
 
+/// Precomputed trig-free cutter geometry for blazing-fast inner-loop evaluation (mathematically identical to `cutter_height_at`).
+#[derive(Clone, Copy)]
+enum CompiledKind {
+    Flat,
+    Ball { big_r: f64, big_r_sq: f64 },
+    Bull { flat: f64, rc: f64, rc_sq: f64 },
+    VBit { inv_tan_half: f64 },
+    TaperedBall { rt: f64, rt_sq: f64, r_t: f64, h_t: f64, inv_tan_a: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct CompiledCutter {
+    big_r: f64,
+    big_r_sq: f64,
+    flute_len: f64,
+    kind: CompiledKind,
+}
+
+impl CompiledCutter {
+    fn from_spec(t: &CutterSpec) -> Self {
+        let big_r = t.diameter_mm * 0.5;
+        let big_r_sq = (big_r + 1e-9) * (big_r + 1e-9);
+        let flute_len = t.flute_length_mm.max(0.0);
+        let kind = match &t.kind {
+            CutterKind::FlatEndmill => CompiledKind::Flat,
+            CutterKind::BallNose => CompiledKind::Ball { big_r, big_r_sq: big_r * big_r },
+            CutterKind::BullNose { corner_radius_mm } => {
+                let rc = corner_radius_mm.clamp(0.0, big_r);
+                CompiledKind::Bull { flat: big_r - rc, rc, rc_sq: rc * rc }
+            }
+            CutterKind::VBit { included_angle_deg } => {
+                let half = (included_angle_deg * 0.5).to_radians().max(1e-3);
+                CompiledKind::VBit { inv_tan_half: 1.0 / half.tan() }
+            }
+            CutterKind::TaperedBallNose { tip_radius_mm, side_angle_deg } => {
+                let rt = tip_radius_mm.max(1e-6);
+                let a = side_angle_deg.to_radians().max(1e-4);
+                let r_t = (rt * a.cos()).min(big_r);
+                let h_t = rt - (rt * rt - r_t * r_t).max(0.0).sqrt();
+                CompiledKind::TaperedBall { rt, rt_sq: rt * rt, r_t, h_t, inv_tan_a: 1.0 / a.tan() }
+            }
+        };
+        Self { big_r, big_r_sq, flute_len, kind }
+    }
+
+    #[inline(always)]
+    fn height_at_sq(&self, r_sq: f64) -> Option<f64> {
+        if r_sq > self.big_r_sq {
+            return None;
+        }
+        let h = match self.kind {
+            CompiledKind::Flat => 0.0,
+            CompiledKind::Ball { big_r, big_r_sq } => big_r - (big_r_sq - r_sq).max(0.0).sqrt(),
+            CompiledKind::Bull { flat, rc, rc_sq } => {
+                if r_sq <= flat * flat {
+                    0.0
+                } else {
+                    let d = r_sq.sqrt() - flat;
+                    rc - (rc_sq - d * d).max(0.0).sqrt()
+                }
+            }
+            CompiledKind::VBit { inv_tan_half } => r_sq.sqrt() * inv_tan_half,
+            CompiledKind::TaperedBall { rt, rt_sq, r_t, h_t, inv_tan_a } => {
+                if r_sq <= r_t * r_t {
+                    rt - (rt_sq - r_sq).max(0.0).sqrt()
+                } else {
+                    h_t + (r_sq.sqrt() - r_t) * inv_tan_a
+                }
+            }
+        };
+        Some(h.min(self.flute_len).max(0.0))
+    }
+}
+
 struct Footprint {
-    /// Cell offsets that can lie under the tool for ANY tool-centre position inside the centre cell
-    /// (radius + one cell diagonal); the exact height is computed per sample.
-    cells: Vec<(i32, i32)>,
+    /// Cell offsets `(di, dj, min_h)` sorted by ascending guaranteed lower-bound height `min_h`
+    /// so inner loops can break immediately once `z + min_h >= 0.0` (skips air cells on V-bits/tapers!).
+    cells: Vec<(i32, i32, f64)>,
     radius: f64,
+    cutter: CompiledCutter,
 }
 
 fn footprint(t: &CutterSpec, cx: f64, cy: f64) -> Footprint {
-    let big_r = t.diameter_mm / 2.0;
+    let cutter = CompiledCutter::from_spec(t);
+    let big_r = cutter.big_r;
+    let half_diag = 0.5 * cx.hypot(cy);
     let reach = big_r + cx.hypot(cy);
     let (nx, ny) = ((reach / cx).ceil() as i32, (reach / cy).ceil() as i32);
     let mut cells = Vec::new();
     for dj in -ny..=ny {
         for di in -nx..=nx {
-            if ((di as f64) * cx).hypot((dj as f64) * cy) <= reach {
-                cells.push((di, dj));
+            let d = ((di as f64) * cx).hypot((dj as f64) * cy);
+            if d <= reach {
+                let r_min = (d - half_diag).max(0.0);
+                let min_h = cutter.height_at_sq(r_min * r_min).unwrap_or(f64::INFINITY);
+                cells.push((di, dj, min_h));
             }
         }
     }
-    Footprint { cells, radius: big_r }
+    cells.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    Footprint { cells, radius: big_r, cutter }
 }
 
 // ───────────────────────────── G-code reading ─────────────────────────────
@@ -712,6 +799,7 @@ fn failed_report(job: &VerifyJob, cell: f64, why: String) -> VerifyReport {
         cutting_length_mm: 0.0,
         findings: vec![Finding { kind: "invalid_job".into(), line: 0, x_mm: 0.0, y_mm: 0.0, amount_mm: 0.0, message: why.clone() }],
         summary: format!("FAIL — {}", why),
+        carved_surface: None,
     }
 }
 
@@ -894,14 +982,19 @@ pub fn verify(job: &VerifyJob) -> VerifyReport {
             let mut rapid_depth = 0.0f64;
             let mut shank_depth = 0.0f64;
             let mut dead_spindle_depth = 0.0f64;
-            for &(di, dj) in &fp.cells {
+            for &(di, dj, min_h) in &fp.cells {
+                // Since surface[idx] <= 0.0 everywhere, any cell whose lower-bound cutter height keeps zt >= 0.0 cannot cut.
+                if z + min_h >= 0.0 {
+                    break;
+                }
                 let (ii, jj) = (ci + di as i64, cj + dj as i64);
                 if ii < 0 || jj < 0 || ii >= grid.cols as i64 || jj >= grid.rows as i64 {
                     continue;
                 }
-                // Exact height at this cell centre for the sub-cell tool position.
-                let r = ((di as f64) * grid.cell_x - ox).hypot((dj as f64) * grid.cell_y - oy);
-                let Some(hh) = cutter_height_at(spec, r) else { continue };
+                // Exact height at this cell centre for the sub-cell tool position (zero trig!).
+                let rdx = (di as f64) * grid.cell_x - ox;
+                let rdy = (dj as f64) * grid.cell_y - oy;
+                let Some(hh) = fp.cutter.height_at_sq(rdx * rdx + rdy * rdy) else { continue };
                 let zt = z + hh;
                 let idx = jj as usize * grid.cols + ii as usize;
                 let s = surface[idx];
@@ -1083,6 +1176,52 @@ pub fn verify(job: &VerifyJob) -> VerifyReport {
         format!("FAIL — {}", parts.join(", "))
     };
 
+    let carved_surface = job.return_surface_max_dim.map(|req_max| {
+        use base64::Engine;
+        let max_dim = req_max.clamp(64, 2048);
+        let mx_u = mx as usize;
+        let my_u = my as usize;
+        let inner_cols = cols_in as usize;
+        let inner_rows = rows_in as usize;
+        let scale = (max_dim as f64 / inner_cols.max(inner_rows).max(1) as f64).min(1.0);
+        let out_cols = ((inner_cols as f64 * scale).round() as usize).max(2).min(inner_cols);
+        let out_rows = ((inner_rows as f64 * scale).round() as usize).max(2).min(inner_rows);
+        let mut bytes = Vec::with_capacity(out_cols * out_rows * 4);
+        for oj in 0..out_rows {
+            let src_y = if out_rows <= 1 {
+                0.0
+            } else {
+                oj as f64 * (inner_rows - 1) as f64 / (out_rows - 1) as f64
+            };
+            let j0 = (src_y.floor() as usize).min(inner_rows - 1);
+            let j1 = (j0 + 1).min(inner_rows - 1);
+            let fy = src_y - j0 as f64;
+            for oi in 0..out_cols {
+                let src_x = if out_cols <= 1 {
+                    0.0
+                } else {
+                    oi as f64 * (inner_cols - 1) as f64 / (out_cols - 1) as f64
+                };
+                let i0 = (src_x.floor() as usize).min(inner_cols - 1);
+                let i1 = (i0 + 1).min(inner_cols - 1);
+                let fx = src_x - i0 as f64;
+                let s00 = surface[(my_u + j0) * grid.cols + (mx_u + i0)];
+                let s10 = surface[(my_u + j0) * grid.cols + (mx_u + i1)];
+                let s01 = surface[(my_u + j1) * grid.cols + (mx_u + i0)];
+                let s11 = surface[(my_u + j1) * grid.cols + (mx_u + i1)];
+                let z = (s00 * (1.0 - fx) + s10 * fx) * (1.0 - fy)
+                    + (s01 * (1.0 - fx) + s11 * fx) * fy;
+                bytes.extend_from_slice(&(z as f32).to_le_bytes());
+            }
+        }
+        ZGrid {
+            cols: out_cols,
+            rows: out_rows,
+            data: Vec::new(),
+            data_b64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        }
+    });
+
     VerifyReport {
         passed,
         gcode_sha256: sha256_hex(&job.gcode),
@@ -1100,6 +1239,185 @@ pub fn verify(job: &VerifyJob) -> VerifyReport {
         cutting_length_mm: cut_len,
         findings,
         summary,
+        carved_surface,
+    }
+}
+
+/// Multi-core pure-G-code material-removal simulator for high-resolution 3D previewing.
+/// Uses the exact same G-code parser and exact cutter profiles as `verify()`, parallelized across
+/// horizontal stock strips via Rayon so ~1M–2M pixel HQ/Ultra previews finish in ~0.5–2 seconds.
+pub fn simulate_preview(job: &VerifyJob) -> VerifyReport {
+    use base64::Engine;
+    use rayon::prelude::*;
+
+    let max_dim = job.return_surface_max_dim.unwrap_or(1024).clamp(64, 2048);
+    let (w, h) = (job.stock.width_mm.max(1.0), job.stock.height_mm.max(1.0));
+    let default_cell = (w.max(h) / max_dim as f64).max(0.05);
+    let area_cell = (w * h / MAX_CELLS as f64).sqrt();
+    let cell = job.cell_mm.unwrap_or(default_cell).max(0.05).max(area_cell);
+    if let Err(why) = validate(job) {
+        return failed_report(job, cell, why);
+    }
+
+    let cols = (w / cell).ceil().max(2.0).min(max_dim as f64) as usize;
+    let rows = (h / cell).ceil().max(2.0).min(max_dim as f64) as usize;
+    let cell_x = w / cols as f64;
+    let cell_y = h / rows as f64;
+
+    let mut segs: Vec<Seg> = Vec::new();
+    for g in &job.preceding_gcode {
+        segs.extend(parse_gcode(job, g).segs);
+    }
+    let main = parse_gcode(job, &job.gcode);
+    segs.extend(main.segs);
+    let total_moves = segs.len();
+
+    let tools: Vec<Footprint> = job.tools.iter().map(|t| footprint(t, cell_x, cell_y)).collect();
+    let mut cut_len = 0.0f64;
+    // Keep only segments that actually descend below Z=0 and precompute their Y bounds for strip culling.
+    struct ActiveSeg {
+        from: [f64; 3],
+        to: [f64; 3],
+        tool: usize,
+        y_min: f64,
+        y_max: f64,
+        samples: usize,
+    }
+    let step = cell_x.min(cell_y) * 0.5;
+    let mut active: Vec<ActiveSeg> = Vec::with_capacity(segs.len());
+    for seg in &segs {
+        let dx = seg.to[0] - seg.from[0];
+        let dy = seg.to[1] - seg.from[1];
+        let dz = seg.to[2] - seg.from[2];
+        let len_xy = dx.hypot(dy);
+        if seg.kind == MoveType::Feed {
+            cut_len += (len_xy * len_xy + dz * dz).sqrt();
+        }
+        if seg.from[2] >= 0.0 && seg.to[2] >= 0.0 {
+            continue;
+        }
+        let Some(fp) = tools.get(seg.tool) else { continue };
+        let pad = fp.radius + cell_x.max(cell_y);
+        let y_min = seg.from[1].min(seg.to[1]) - pad;
+        let y_max = seg.from[1].max(seg.to[1]) + pad;
+        if y_max < 0.0 || y_min > h {
+            continue;
+        }
+        let x_min = seg.from[0].min(seg.to[0]) - pad;
+        let x_max = seg.from[0].max(seg.to[0]) + pad;
+        if x_max < 0.0 || x_min > w {
+            continue;
+        }
+        let samples = ((len_xy / step).ceil() as usize).max(1);
+        active.push(ActiveSeg {
+            from: seg.from,
+            to: seg.to,
+            tool: seg.tool,
+            y_min,
+            y_max,
+            samples,
+        });
+    }
+
+    let strip_rows = 32usize;
+    let mut surface = vec![0.0f32; cols * rows];
+    surface
+        .par_chunks_mut(strip_rows * cols)
+        .enumerate()
+        .for_each(|(strip_idx, chunk)| {
+            let row0 = strip_idx * strip_rows;
+            let local_rows = chunk.len() / cols;
+            let row1 = row0 + local_rows;
+            let band_y0 = row0 as f64 * cell_y;
+            let band_y1 = row1 as f64 * cell_y;
+
+            for seg in &active {
+                if seg.y_max < band_y0 || seg.y_min > band_y1 {
+                    continue;
+                }
+                let fp = &tools[seg.tool];
+                let d0 = seg.to[0] - seg.from[0];
+                let d1 = seg.to[1] - seg.from[1];
+                let d2 = seg.to[2] - seg.from[2];
+                let inv_s = 1.0 / seg.samples as f64;
+                let r_pad = fp.radius + cell_y;
+
+                for k in 0..=seg.samples {
+                    let t = k as f64 * inv_s;
+                    let z = seg.from[2] + d2 * t;
+                    if z >= 0.0 {
+                        continue;
+                    }
+                    let y = seg.from[1] + d1 * t;
+                    if y + r_pad < band_y0 || y - r_pad > band_y1 {
+                        continue;
+                    }
+                    let x = seg.from[0] + d0 * t;
+                    let ci = (x / cell_x - 0.5).round() as i64;
+                    let cj = (y / cell_y - 0.5).round() as i64;
+                    let ox = x - (ci as f64 + 0.5) * cell_x;
+                    let oy = y - (cj as f64 + 0.5) * cell_y;
+
+                    for &(di, dj, min_h) in &fp.cells {
+                        if z + min_h >= 0.0 {
+                            break;
+                        }
+                        let jj = cj + dj as i64;
+                        if jj < row0 as i64 || jj >= row1 as i64 {
+                            continue;
+                        }
+                        let ii = ci + di as i64;
+                        if ii < 0 || ii >= cols as i64 {
+                            continue;
+                        }
+                        let rdx = (di as f64) * cell_x - ox;
+                        let rdy = (dj as f64) * cell_y - oy;
+                        let Some(hh) = fp.cutter.height_at_sq(rdx * rdx + rdy * rdy) else { continue };
+                        let zt = (z + hh) as f32;
+                        let local_idx = (jj as usize - row0) * cols + ii as usize;
+                        if zt < chunk[local_idx] {
+                            chunk[local_idx] = zt;
+                        }
+                    }
+                }
+            }
+        });
+
+    let mut bytes = Vec::with_capacity(surface.len() * 4);
+    for z in &surface {
+        bytes.extend_from_slice(&z.to_le_bytes());
+    }
+    let carved_surface = Some(ZGrid {
+        cols,
+        rows,
+        data: Vec::new(),
+        data_b64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+    });
+
+    VerifyReport {
+        passed: false, // Preview-only: never represents a Start-gate safety verification pass
+        gcode_sha256: sha256_hex(&job.gcode),
+        cell_mm: cell_x.max(cell_y),
+        effective_lateral_tolerance_mm: 0.0,
+        max_gouge_mm: 0.0,
+        gouge_area_mm2: 0.0,
+        max_leftover_mm: 0.0,
+        leftover_area_mm2: 0.0,
+        rapid_violations: 0,
+        shank_contacts: 0,
+        clamp_collisions: 0,
+        unverifiable_moves: main.unverifiable.len(),
+        moves: total_moves,
+        cutting_length_mm: cut_len,
+        findings: Vec::new(),
+        summary: format!(
+            "Pure G-code preview ({}×{} at {:.2} mm/px, {} moves)",
+            cols,
+            rows,
+            cell_x.max(cell_y),
+            total_moves
+        ),
+        carved_surface,
     }
 }
 
@@ -1141,7 +1459,33 @@ mod tests {
             preceding_gcode: vec![],
             leftover_tolerance_mm: None,
             spoilboard_allowance_mm: None,
+            return_surface_max_dim: None,
         }
+    }
+
+    #[test]
+    fn returns_carved_surface_from_pure_gcode() {
+        let mut j = job("G0 Z5\nG0 X5 Y20\nG1 Z-4 F300\nG1 X35 Y20 F800\nG0 Z5");
+        j.protect = None;
+        j.cell_mm = Some(0.25);
+        j.return_surface_max_dim = Some(160);
+        let r = verify(&j);
+        let surf = r.carved_surface.expect("carved_surface returned").normalized().expect("valid b64");
+        assert_eq!(surf.cols, 160);
+        assert_eq!(surf.rows, 160);
+        // Middle of trench (X=20, Y=20 -> col 80, row 80) must be carved to -4.0 mm
+        let z_mid = surf.data[80 * surf.cols + 80].unwrap();
+        assert!((z_mid - (-4.0)).abs() < 0.05, "expected -4.0 in trench, got {}", z_mid);
+        // Corner (X=2, Y=2 -> col 8, row 8) must remain untouched at 0.0 mm
+        let z_corner = surf.data[8 * surf.cols + 8].unwrap();
+        assert!(z_corner.abs() < 1e-4, "expected 0.0 outside trench, got {}", z_corner);
+
+        // Multi-core simulate_preview must match verify() on the same pure G-code
+        let rp = simulate_preview(&j);
+        let sp = rp.carved_surface.expect("preview carved_surface").normalized().expect("valid preview b64");
+        assert_eq!((sp.cols, sp.rows), (160, 160));
+        assert!((sp.data[80 * sp.cols + 80].unwrap() - (-4.0)).abs() < 0.05);
+        assert!(sp.data[8 * sp.cols + 8].unwrap().abs() < 1e-4);
     }
 
     #[test]

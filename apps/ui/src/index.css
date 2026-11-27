@@ -1,29 +1,138 @@
 @import "tailwindcss";
 
+/*
+ * CarveForge Studio Theme — Anodized Graphite & Machined Brass
+ * Replaces default blue-tinted Tailwind dark/neon presets with a calm,
+ * precision industrial workshop palette (neutral charcoal surfaces, warm
+ * brushed copper/brass primary accent, restrained instrumentation tones).
+ */
+@theme {
+  /* Neutral warm-graphite surface ramp (replaces cold blue slate) */
+  --color-slate-50: #f5f5f4;
+  --color-slate-100: #e8e7e4;
+  --color-slate-200: #d3d2ce;
+  --color-slate-300: #b2b3b8;
+  --color-slate-400: #878a92;
+  --color-slate-500: #63666f;
+  --color-slate-600: #464952;
+  --color-slate-700: #31343b;
+  --color-slate-800: #23262b;
+  --color-slate-900: #181a1e;
+  --color-slate-950: #111316;
+
+  /* Machined copper / brushed brass primary accent (replaces electric neon amber) */
+  --color-amber-200: #f3d7b3;
+  --color-amber-300: #e7b880;
+  --color-amber-400: #db9c56;
+  --color-amber-500: #c8843c;
+  --color-amber-600: #a86a29;
+  --color-amber-950: #2b1d10;
+
+  /* Restrained instrumentation accents (calm sage, anodized steel-teal, muted plum, matte workshop red) */
+  --color-emerald-200: #b7e3cc;
+  --color-emerald-300: #7ec9a2;
+  --color-emerald-400: #4eb07f;
+  --color-emerald-500: #3a9668;
+  --color-emerald-950: #13251c;
+
+  --color-cyan-200: #bedce2;
+  --color-cyan-300: #8ec0ca;
+  --color-cyan-400: #66a3b0;
+  --color-cyan-500: #4d8a96;
+  --color-cyan-950: #152327;
+
+  --color-purple-100: #e9e4f2;
+  --color-purple-200: #d5cce6;
+  --color-purple-300: #b5a6d4;
+  --color-purple-400: #9783bf;
+  --color-purple-500: #7e6aa8;
+  --color-purple-950: #1e1a27;
+
+  --color-blue-400: #7096c4;
+  --color-sky-400: #7da3c7;
+
+  --color-red-100: #f8d8d8;
+  --color-red-200: #efb5b5;
+  --color-red-300: #e08a8a;
+  --color-red-400: #cf6262;
+  --color-red-500: #bc4b4b;
+  --color-red-600: #a63a3a;
+  --color-red-950: #2a1414;
+}
+
 :root {
   color-scheme: dark;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 
 * {
   box-sizing: border-box;
 }
 
-/* Crisp industrial CAD scrollbar */
+body {
+  background-color: #111316;
+  color: #e8e7e4;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-mono {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision anodized scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #090d16;
+  background: #111316;
 }
 ::-webkit-scrollbar-thumb {
-  background: #273248;
-  border-radius: 3px;
+  background: #2f333a;
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3d4f70;
+  background: #474c56;
 }
 
+/* Tactile machined range slider */
 input[type="range"] {
-  accent-color: #f59e0b;
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  background: #272a30;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: #db9c56;
+  border: 2px solid #16181c;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+input[type="range"]::-webkit-slider-thumb:hover {
+  background: #e7b880;
+  transform: scale(1.1);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: #db9c56;
+  border: 2px solid #16181c;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+}
+
+input[type="checkbox"] {
+  accent-color: #c8843c;
 }

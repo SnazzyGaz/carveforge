@@ -369,23 +369,115 @@ export function composeReliefStack(
 
   const composite = new Float32Array(w * h);
   let hasBase = false;
+  const preserveAspect = mods.preserve_aspect !== false;
+  const outsideMode = mods.outside_mode ?? 'flush_top';
+  const scaleFrac = Math.min(1, Math.max(0.3, (mods.design_scale_pct ?? 100) / 100));
+  const boardAspect = sizeX / Math.max(1e-4, sizeY);
+  let baseX0 = 0;
+  let baseY0 = 0;
+  let baseX1 = 1;
+  let baseY1 = 1;
+  let baseBorderPost = 0;
 
   for (const layer of layers) {
     if (!layer.visible) continue;
-    const grid =
-      layer.width === w && layer.height === h
-        ? layer.raw
-        : resampleGrid(layer.raw, layer.width, layer.height, w, h);
+    const natW = layer.naturalWidth && layer.naturalWidth > 0 ? layer.naturalWidth : layer.width;
+    const natH = layer.naturalHeight && layer.naturalHeight > 0 ? layer.naturalHeight : layer.height;
+    const layerAspect = natW / Math.max(1, natH);
+
+    // Fit artwork centered inside the board at its true aspect ratio (unless user explicitly disables preserve_aspect)
+    let fitFracX = scaleFrac;
+    let fitFracY = scaleFrac;
+    if (preserveAspect) {
+      if (boardAspect > layerAspect) {
+        fitFracY = scaleFrac;
+        fitFracX = scaleFrac * (layerAspect / boardAspect);
+      } else {
+        fitFracX = scaleFrac;
+        fitFracY = scaleFrac * (boardAspect / layerAspect);
+      }
+    }
+    const x0 = (1 - fitFracX) * 0.5;
+    const y0 = (1 - fitFracY) * 0.5;
+    const sameFullGrid =
+      layer.width === w &&
+      layer.height === h &&
+      Math.abs(fitFracX - 1) < 1e-4 &&
+      Math.abs(fitFracY - 1) < 1e-4;
+
+    const lw = layer.width;
+    const lh = layer.height;
+    const lraw = layer.raw;
+    // Mean of the artwork's border pixels (used in 'match_art' mode so letterboxing matches the artwork's edge).
+    let borderSum = 0;
+    let borderN = 0;
+    for (let i = 0; i < lw; i++) {
+      borderSum += lraw[i] + lraw[(lh - 1) * lw + i];
+      borderN += 2;
+    }
+    for (let j = 1; j < lh - 1; j++) {
+      borderSum += lraw[j * lw] + lraw[j * lw + lw - 1];
+      borderN += 2;
+    }
+    const borderMean = borderN ? borderSum / borderN : 0;
+
+    if (!hasBase) {
+      baseX0 = x0;
+      baseY0 = y0;
+      baseX1 = x0 + fitFracX;
+      baseY1 = y0 + fitFracY;
+      const bVal = layer.invert ? 1 - borderMean : borderMean;
+      baseBorderPost = Math.min(1, Math.max(0, bVal * layer.weight));
+    }
 
     for (let y = 0; y < h; y++) {
-      const sy = layer.flipY ? h - 1 - y : y;
       const dstRow = y * w;
-      const srcRow = sy * w;
+      const ny = h > 1 ? y / (h - 1) : 0.5;
+      const lyNorm = (ny - y0) / Math.max(1e-6, fitFracY);
+      const insideY = lyNorm >= 0 && lyNorm <= 1;
       for (let x = 0; x < w; x++) {
-        const sx = layer.flipX ? w - 1 - x : x;
-        let v = grid[srcRow + sx];
-        if (layer.invert) v = 1 - v;
-        v = Math.min(1, Math.max(0, v * layer.weight));
+        const nx = w > 1 ? x / (w - 1) : 0.5;
+        const lxNorm = (nx - x0) / Math.max(1e-6, fitFracX);
+        let rawVal = 0;
+        let isUntouchedTop = false;
+        if (sameFullGrid) {
+          const sy = layer.flipY ? h - 1 - y : y;
+          const sx = layer.flipX ? w - 1 - x : x;
+          rawVal = lraw[sy * w + sx];
+        } else if (!(insideY && lxNorm >= 0 && lxNorm <= 1)) {
+          // Outside the fitted artwork:
+          // - An overlay layer leaves the stack untouched (neutral for every blend mode).
+          // - In 'flush_top' mode, non-design wood stays at untouched stock top (1.0 -> Z = 0.0 mm),
+          //   flush with the highest design peaks regardless of invert/weight.
+          // - In 'match_art' mode, the board matches the artwork's own border height.
+          if (hasBase) continue;
+          if (outsideMode === 'flush_top') {
+            isUntouchedTop = true;
+          } else {
+            rawVal = borderMean;
+          }
+        } else {
+          const uNorm = layer.flipX ? 1 - lxNorm : lxNorm;
+          const vNorm = layer.flipY ? 1 - lyNorm : lyNorm;
+          const fu = uNorm * (lw - 1);
+          const fv = vNorm * (lh - 1);
+          const ix0 = Math.min(lw - 1, Math.floor(fu));
+          const iy0 = Math.min(lh - 1, Math.floor(fv));
+          const ix1 = Math.min(lw - 1, ix0 + 1);
+          const iy1 = Math.min(lh - 1, iy0 + 1);
+          const fx = fu - ix0;
+          const fy = fv - iy0;
+          const a = lraw[iy0 * lw + ix0];
+          const b = lraw[iy0 * lw + ix1];
+          const c = lraw[iy1 * lw + ix0];
+          const d = lraw[iy1 * lw + ix1];
+          rawVal = a + (b - a) * fx + (c + (d - c) * fx - (a + (b - a) * fx)) * fy;
+        }
+        let v = isUntouchedTop ? 1.0 : rawVal;
+        if (!isUntouchedTop) {
+          if (layer.invert) v = 1 - v;
+          v = Math.min(1, Math.max(0, v * layer.weight));
+        }
         const idx = dstRow + x;
         if (!hasBase) {
           composite[idx] = v;
@@ -419,6 +511,9 @@ export function composeReliefStack(
   const marginMm = Math.max(0, Math.min(mods.board_margin_mm || 0, Math.min(sizeX, sizeY) * 0.35));
   const innerW = Math.max(1, sizeX - marginMm * 2);
   const innerH = Math.max(1, sizeY - marginMm * 2);
+  const hasLetterbox =
+    baseX0 > 1e-4 || baseY0 > 1e-4 || baseX1 < 1 - 1e-4 || baseY1 < 1 - 1e-4;
+  const baseBorderNorm = Math.min(1, Math.max(0, (baseBorderPost - mods.black_clip) / span));
   const out = new Float32Array(w * h);
 
   for (let y = 0; y < h; y++) {
@@ -481,19 +576,44 @@ export function composeReliefStack(
         continue;
       }
 
+      const inBaseArt =
+        nx >= baseX0 - 1e-6 &&
+        nx <= baseX1 + 1e-6 &&
+        ny >= baseY0 - 1e-6 &&
+        ny <= baseY1 + 1e-6;
+
+      // In 'flush_top' mode, untouched non-design wood outside a letterboxed/scaled relief stays dead-flat at Z = 0.0 mm
+      // (flush with the highest design peaks, zero wasted surfacing and zero board-edge chamfer!).
+      if (outsideMode === 'flush_top' && hasLetterbox && !inBaseArt) {
+        out[row + x] = 0;
+        continue;
+      }
+
       let v = (smoothed[row + x] - mods.black_clip) / span;
       v = Math.min(1, Math.max(0, v));
 
-      if (fade > 1e-4) {
-        const dx = Math.min(nx, 1 - nx);
-        const dy = Math.min(ny, 1 - ny);
+      const artNx = hasLetterbox ? (nx - baseX0) / Math.max(1e-6, baseX1 - baseX0) : nx;
+      const artNy = hasLetterbox ? (ny - baseY0) / Math.max(1e-6, baseY1 - baseY0) : ny;
+
+      if (fade > 1e-4 && inBaseArt) {
+        // Soften Edges feathers the artwork's own boundary (never chamfering the outer rim of untouched stock!)
+        const dx = Math.min(artNx, 1 - artNx);
+        const dy = Math.min(artNy, 1 - artNy);
         const fx = dx < fade ? 0.5 - 0.5 * Math.cos((Math.PI * dx) / fade) : 1;
         const fy = dy < fade ? 0.5 - 0.5 * Math.cos((Math.PI * dy) / fade) : 1;
-        v *= fx * fy;
+        const f = fx * fy;
+        if (outsideMode === 'flush_top' && hasLetterbox) {
+          // Gently ramp the pocket edge UP to meet the untouched Z = 0.0 mm board top
+          v = 1 - (1 - v) * f;
+        } else {
+          // Feather smoothly into the surrounding art floor (0 for full-board, border height for letterboxed match_art)
+          const target = hasLetterbox ? baseBorderNorm : 0;
+          v = target + (v - target) * f;
+        }
       }
 
-      const rx = (nx - 0.5) * 2;
-      const ry = (ny - 0.5) * 2;
+      const rx = (artNx - 0.5) * 2;
+      const ry = (artNy - 0.5) * 2;
       const r2 = Math.min(1, rx * rx + ry * ry);
       const dome = (1 - r2) * mods.dome_dish_mm;
 
@@ -512,10 +632,12 @@ export function composeReliefStack(
 }
 
 /**
- * Computes a crisp RGBA tangent-space normal map directly from a physical Z-mm heightfield
- * using Sobel gradients so micro-details (whiskers, fur, fine engravings) render razor-sharp in 3D.
+ * Computes a crisp RGBA tangent-space normal map directly from a physical Z-mm heightfield.
+ * For high-res pure-G-code simulated surfaces (`denoiseSimulated = true`), uses an exact 5×5 Gaussian-derivative
+ * kernel (`[1,4,6,4,1] ⊗ [-1,-2,0,2,1] / 128`) that eliminates 1-pixel simulator stamping dimples and stepover/grid
+ * beat-frequency stipple on smooth skin/slopes while keeping hair, eyes, and carved ridges razor-sharp!
  */
-export function buildNormalMapRGBA(hf: Heightfield): Uint8Array {
+export function buildNormalMapRGBA(hf: Heightfield, denoiseSimulated = false): Uint8Array {
   const { width: w, height: h, size_x_mm, size_y_mm, data } = hf;
   const dx = size_x_mm / Math.max(1, w - 1);
   const dy = size_y_mm / Math.max(1, h - 1);
@@ -523,6 +645,46 @@ export function buildNormalMapRGBA(hf: Heightfield): Uint8Array {
 
   const sample = (x: number, y: number) =>
     data[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))];
+
+  if (denoiseSimulated) {
+    const invDx = 1 / (128 * dx);
+    const invDy = 1 / (128 * dy);
+    const wS = [1, 4, 6, 4, 1];
+    const wD = [-1, -2, 0, 2, 1];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let sxSum = 0;
+        let sySum = 0;
+        for (let oy = -2; oy <= 2; oy++) {
+          const sy = Math.min(h - 1, Math.max(0, y + oy));
+          const row = sy * w;
+          const wsY = wS[oy + 2];
+          const wdY = wD[oy + 2];
+          for (let ox = -2; ox <= 2; ox++) {
+            const sx = Math.min(w - 1, Math.max(0, x + ox));
+            const v = data[row + sx];
+            sxSum += v * wsY * wD[ox + 2];
+            sySum += v * wdY * wS[ox + 2];
+          }
+        }
+        const dzdx = sxSum * invDx;
+        const dzdy = sySum * invDy;
+        let nx = -dzdx;
+        let ny = -dzdy;
+        let nz = 1.0;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        nx /= len;
+        ny /= len;
+        nz /= len;
+        const outIdx = (y * w + x) * 4;
+        rgba[outIdx] = Math.round((nx * 0.5 + 0.5) * 255);
+        rgba[outIdx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+        rgba[outIdx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+        rgba[outIdx + 3] = 255;
+      }
+    }
+    return rgba;
+  }
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {

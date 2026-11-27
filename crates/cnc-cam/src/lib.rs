@@ -590,7 +590,8 @@ pub fn generate_finishing_pass(
             }
 
             total_samples += 1;
-            let z = sample_cl_conservative(&cl, x, y);
+            // `cl` is already built with a 1-cell conservative kernel; smooth bilinear sampling avoids grid-column banding.
+            let z = cl.sample_mm(x, y) as f64;
 
             // Automatic Rest Machining check: did roughing actually clear within `rest_thresh` of the target relief?
             let needs_cut = if params.enable_rest_machining {

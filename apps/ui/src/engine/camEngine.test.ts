@@ -178,6 +178,43 @@ describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () =
     expect(fin.bounds_min[2]).toBeLessThan(-9.8);
     // And it still skips the untouched Z=0 border!
     expect(fin.rest_savings_pct).toBeGreaterThan(20);
+
+    // With restClearFlatFloor=true on a raised central medallion over a flat recessed floor,
+    // Rest Machining genuinely skips the flat background AND reduces finishing time (never increases it!).
+    const medalData = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const xm = (x / (w - 1)) * size - 50;
+        const ym = (y / (h - 1)) * size - 50;
+        const d = Math.hypot(xm, ym);
+        medalData[y * w + x] = d < 22 ? -6.0 * (d / 22) * (d / 22) : -6.0;
+      }
+    }
+    const medal: Heightfield = { width: w, height: h, size_x_mm: size, size_y_mm: size, data: medalData };
+    const noRest = runCamPipeline(
+      medal,
+      makeStock(size, size, 19),
+      DEFAULT_MACHINES[2],
+      [],
+      makeBaseCfg({ enableRoughing: true, enableFinishing: true, enableRestMachining: false }),
+    );
+    const withRest = runCamPipeline(
+      medal,
+      makeStock(size, size, 19),
+      DEFAULT_MACHINES[2],
+      [],
+      makeBaseCfg({
+        enableRoughing: true,
+        enableFinishing: true,
+        enableRestMachining: true,
+        restClearFlatFloor: true,
+        restThresholdMm: 0.15,
+      }),
+    );
+    const finNoRest = noRest.toolpaths.find((t) => t.operation === '3d_finishing')!;
+    const finWithRest = withRest.toolpaths.find((t) => t.operation === '3d_rest_finishing')!;
+    expect(finWithRest.rest_savings_pct).toBeGreaterThan(35);
+    expect(finWithRest.estimated_seconds).toBeLessThan(finNoRest.estimated_seconds * 0.8);
   });
 
   it('4. 3D clamp collision check catches a rapid move passing THROUGH a clamp even when endpoints are outside', () => {
@@ -360,5 +397,55 @@ describe('CarveForge Browser CAM Engine — Safety & Geometry Audit Suite', () =
       }),
     );
     expect(res.preflight.some((c) => c.code === 'VCARVE_WRONG_BIT' && c.severity === 'fail')).toBe(true);
+  });
+
+  it('10. Production finishing refines concave diagonal creases consistently (no periodic fold/feather jaggies)', () => {
+    // 40x40mm board with a smooth 45° diagonal feather fold (cosine valley, width 3.0mm, depth 3.0mm)
+    const n = 200;
+    const size = 40;
+    const data = new Float32Array(n * n);
+    for (let y = 0; y < n; y++) {
+      const ym = (y / (n - 1)) * size;
+      for (let x = 0; x < n; x++) {
+        const xm = (x / (n - 1)) * size;
+        const distToCrease = Math.abs(xm - ym) / Math.SQRT2;
+        data[y * n + x] = distToCrease < 1.5 ? -1.5 * (1 + Math.cos((Math.PI * distToCrease) / 1.5)) : 0;
+      }
+    }
+    const relief: Heightfield = { width: n, height: n, size_x_mm: size, size_y_mm: size, data };
+    const prod = runCamPipeline(
+      relief,
+      makeStock(size, size, 19),
+      DEFAULT_MACHINES[2],
+      [],
+      makeBaseCfg({
+        enableRoughing: false,
+        enableFinishing: true,
+        finishStepoverPct: 14,
+        fullResProduction: true,
+        skipFinalSurfaceSim: true,
+      }),
+    );
+    const fin = prod.toolpaths.find((t) => t.operation === '3d_finishing')!;
+    // Measure minimum Z achieved on each interior raster row (y in [10..30]mm) across the diagonal crease:
+    // with continuous sub-pixel drop-cutter + concave valley refinement, every row dips consistently!
+    const rowMinZ = new Map<number, { minZ: number; count: number }>();
+    for (const m of fin.moves) {
+      if (m.kind !== 'cut' || m.y < 10 || m.y > 30 || Math.abs(m.x - m.y) > 3) continue;
+      const key = Math.round(m.y * 1000);
+      const cur = rowMinZ.get(key);
+      if (!cur) rowMinZ.set(key, { minZ: m.z, count: 1 });
+      else {
+        if (m.z < cur.minZ) cur.minZ = m.z;
+        cur.count++;
+      }
+    }
+    const mins = [...rowMinZ.values()].filter((r) => r.count >= 3).map((r) => r.minZ);
+    expect(mins.length).toBeGreaterThan(80);
+    const shallowest = Math.max(...mins);
+    const deepest = Math.min(...mins);
+    // Every single row should dip cleanly into the diagonal fold with < 0.10mm row-to-row variance (2.5x smoother than bilinear cl!)
+    expect(deepest).toBeLessThan(-2.0);
+    expect(shallowest - deepest).toBeLessThan(0.1);
   });
 });

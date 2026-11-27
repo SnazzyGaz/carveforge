@@ -15,6 +15,7 @@ export default defineConfig({
           three: ['three'],
           react: ['react', 'react-dom'],
           icons: ['lucide-react'],
+          geometry: ['clipper-lib', 'd3-contour', 'd3-delaunay', 'fast-png'],
         },
       },
     },

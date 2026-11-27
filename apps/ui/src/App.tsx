@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   Sliders,
   Sparkles,
+  Sun,
   Trash2,
   Type,
   Upload,
@@ -47,7 +48,9 @@ import {
   type AutoFixAction,
   type BlendMode,
   type ClampZone,
+  type Heightfield,
   type MachineStatus,
+  type MaterialPreset,
   type OriginMode,
   type PostDialect,
   type ReliefLayer,
@@ -85,16 +88,18 @@ import {
   runCamPipeline,
   type CamPipelineResult,
 } from './engine/camEngine';
+import { runProductionCamAsync } from './engine/runProductionCam';
 import { Viewport3D, type CameraPreset } from './components/Viewport3D';
 import { InfoTooltip } from './components/InfoTooltip';
 import { NumericInput } from './components/NumericInput';
 import { ToolCribModal } from './components/ToolCribModal';
 import { SignStudioModal } from './components/SignStudioModal';
-import { buildVerifyJob, type VerifyReport } from './engine/verifyPackage';
+import { buildVerifyJob, decodeF32Base64, type VerifyReport } from './engine/verifyPackage';
 import { AskDialog, type AskOptions, type AskRequest } from './components/AskDialog';
 
 type WorkspaceTab = 'relief' | 'cam' | 'simulate' | 'machine';
 type DisplayUnit = 'mm' | 'in';
+const NO_TOOLPATHS: Toolpath[] = [];
 /** One file of a streamed job: everything cut with one bit. */
 type JobStage = { gcode: string; toolLabel: string; toolNumber: number; ops: string };
 /** What the checker compares each stage against, frozen when the job starts. */
@@ -228,11 +233,16 @@ export default function App() {
     safe_z_mm: 14,
     material_id: 'walnut',
   });
-  const [lockAspect, setLockAspect] = useState(true);
-  const [aspectRatio, setAspectRatio] = useState(1.0); // width / height
   const [machineId, setMachineId] = useState<string>('prosumer-screw-1200');
   const [clamps, setClamps] = useState<ClampZone[]>(() => buildSafeSideClamps(200, 200));
+  const [clampsCustomized, setClampsCustomized] = useState(false);
   const [showClamps, setShowClamps] = useState(true);
+  const sidebarScrollRef = useRef<HTMLDivElement>(null);
+
+  // Always start at the top of the left panel when switching workflow tabs (never hide Tab 3's mode toggle!)
+  useEffect(() => {
+    sidebarScrollRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
 
   // 2. Non-Destructive Relief Layer Stack & Modifiers
   const [layers, setLayers] = useState<ReliefLayer[]>(() => [
@@ -260,9 +270,12 @@ export default function App() {
     black_clip: 0.03,
     white_clip: 1.0,
     smooth_iterations: 0,
-    edge_fade_pct: 0.02,
+    edge_fade_pct: 0,
     dome_dish_mm: 0,
     board_margin_mm: 0,
+    design_scale_pct: 100,
+    preserve_aspect: true,
+    outside_mode: 'flush_top',
   });
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -286,11 +299,13 @@ export default function App() {
   const [finishAngleDeg, setFinishAngleDeg] = useState(0);
   const [enableRestMachining, setEnableRestMachining] = useState(false);
   const [restThresholdMm, setRestThresholdMm] = useState(0.15);
+  const [restClearFlatFloor, setRestClearFlatFloor] = useState(true);
   const [enableProfileCutout, setEnableProfileCutout] = useState(false);
   const [profileTabCount, setProfileTabCount] = useState(4);
 
   const [customFinishStepover, setCustomFinishStepover] = useState<number | null>(null);
   const [customRoughStepdown, setCustomRoughStepdown] = useState<number | null>(null);
+  const [productionGridMax, setProductionGridMax] = useState<420 | 768 | 1024>(420);
 
   // Direct 2.5D SVG Vector Carving State (Profile / Pocket / V-Carve — zero STL!)
   const [svgDoc, setSvgDoc] = useState<SvgVectorDocument | null>(null);
@@ -303,12 +318,31 @@ export default function App() {
     tabsEnabled: true,
   });
 
-  // 4. Simulation State
+  // 4. Simulation & Pure-G-Code HQ/Ultra Preview State
   const [shaderMode, setShaderMode] = useState<ShaderMode>('material');
-  const [showToolpaths, setShowToolpaths] = useState(true);
+  // Independent overlay toggle for Tab 3 (3D Preview) — defaults OFF so preview shows clean carved wood
+  // and NEVER affects Tab 2 (Bits & Paths), which always displays toolpaths!
+  const [showPreviewToolpaths, setShowPreviewToolpaths] = useState(false);
   const [simProgress, setSimProgress] = useState(1.0);
   const [simPlaying, setSimPlaying] = useState(false);
   const [simSpeed, setSimSpeed] = useState(12);
+  const [lightAngleDeg, setLightAngleDeg] = useState(35);
+  const [woodFinish, setWoodFinish] = useState<'raw' | 'satin'>('satin');
+  const [previewMode, setPreviewMode] = useState<'finished' | 'replay'>('finished');
+  const [previewQuality, setPreviewQuality] = useState<'high' | 'ultra'>('high');
+  const [previewStage, setPreviewStage] = useState<'final' | 'rough' | 'design'>('final');
+  const [gcodePreviewLoading, setGcodePreviewLoading] = useState(false);
+  const previewReqIdRef = useRef(0);
+  const previewAutoBlockedRef = useRef(false);
+  const [gcodePreview, setGcodePreview] = useState<{
+    surface: Heightfield;
+    roughSurface: Heightfield | null;
+    quality: 'high' | 'ultra';
+    moves: number;
+    cellMm: number;
+    elapsedMs: number;
+    stale: boolean;
+  } | null>(null);
 
   // 5. Post-Processor, USB Serial Port Picker & Machine Control / Daemon State
   const [dialect, setDialect] = useState<PostDialect>('grbl');
@@ -396,7 +430,11 @@ export default function App() {
 
           const wsUrl = `${DAEMON_URL.replace('http', 'ws')}/ws/machine?token=${encodeURIComponent(DAEMON_TOKEN)}`;
           ws = new WebSocket(wsUrl);
+          let lastFrame = '';
           ws.onmessage = (ev) => {
+            // The daemon repeats an unchanged status on every poll: skip those so the app doesn't re-render for nothing.
+            if (typeof ev.data === 'string' && ev.data === lastFrame) return;
+            lastFrame = typeof ev.data === 'string' ? ev.data : '';
             try {
               setMachineStatus(JSON.parse(ev.data) as MachineStatus);
             } catch {
@@ -475,8 +513,7 @@ export default function App() {
       projectName,
       unit,
       stock,
-      lockAspect,
-      aspectRatio,
+      woodFinish,
       machineId,
       clamps,
       modifiers,
@@ -489,6 +526,7 @@ export default function App() {
       finishAngleDeg,
       enableRestMachining,
       restThresholdMm,
+      restClearFlatFloor,
       enableProfileCutout,
       dialect,
       customTools,
@@ -505,10 +543,12 @@ export default function App() {
       if (parsed.projectName) setProjectName(parsed.projectName);
       if (parsed.unit === 'mm' || parsed.unit === 'in') setUnit(parsed.unit);
       if (parsed.stock) setStock(parsed.stock);
-      if (typeof parsed.lockAspect === 'boolean') setLockAspect(parsed.lockAspect);
-      if (typeof parsed.aspectRatio === 'number') setAspectRatio(parsed.aspectRatio);
+      if (parsed.woodFinish === 'raw' || parsed.woodFinish === 'satin') setWoodFinish(parsed.woodFinish);
       if (parsed.machineId) setMachineId(parsed.machineId);
-      if (Array.isArray(parsed.clamps)) setClamps(parsed.clamps);
+      if (Array.isArray(parsed.clamps)) {
+        setClamps(parsed.clamps);
+        setClampsCustomized(true);
+      }
       if (parsed.modifiers) setModifiers((m) => ({ ...m, ...parsed.modifiers }));
       if (typeof parsed.aggressiveness === 'number') setAggressiveness(parsed.aggressiveness);
       if (typeof parsed.enableRoughing === 'boolean') setEnableRoughing(parsed.enableRoughing);
@@ -597,6 +637,7 @@ export default function App() {
       finishAngleDeg,
       enableRestMachining,
       restThresholdMm,
+      restClearFlatFloor,
       enableProfileCutout,
       tabCount: profileTabCount,
       tabWidthMm: 8,
@@ -605,6 +646,7 @@ export default function App() {
       svgCarve,
       svgTool,
       svgFeeds,
+      productionGridMax,
     }),
     [
       enableRoughing,
@@ -619,18 +661,24 @@ export default function App() {
       finishAngleDeg,
       enableRestMachining,
       restThresholdMm,
+      restClearFlatFloor,
       enableProfileCutout,
       profileTabCount,
       svgDoc,
       svgCarve,
       svgTool,
       svgFeeds,
+      productionGridMax,
     ],
   );
 
-  // Mark CAM stale whenever geometry/stock/clamps/CAM settings change
+  // Mark CAM & any cached HQ G-code preview stale whenever geometry/stock/clamps/CAM settings change
   useEffect(() => {
     setCamDirty(true);
+    previewReqIdRef.current += 1;
+    previewAutoBlockedRef.current = false;
+    setGcodePreviewLoading(false);
+    setGcodePreview((prev) => (prev ? { ...prev, stale: true } : null));
   }, [targetRelief, stock, machine, clamps, camConfig]);
 
   const triggerCamCompute = useCallback(() => {
@@ -785,10 +833,11 @@ export default function App() {
         const newSafeZ = Math.min(stock.safe_z_mm, Math.max(6, machine.travel_z_mm * 0.25));
         setStock((s) => ({ ...s, width_mm: newW, height_mm: newH, safe_z_mm: Math.round(newSafeZ) }));
         setModifiers((m) => ({ ...m, z_height_mm: Math.min(m.z_height_mm, maxAllowedZ) }));
-        // Never silently overwrite user-defined clamps — keep physical clamp positions accurate!
+        if (!clampsCustomized) {
+          setClamps(buildSafeSideClamps(newW, newH));
+        }
         flashToast(`Auto-Fixed: Board resized to ${newW}×${newH}mm to fit ${machine.name} (verify your clamps).`);
       } else if (action === 'clear_clamps') {
-        // NEVER silently move on-screen clamps while real physical clamps stay on the table!
         const maxClampH = clamps.reduce((m, c) => Math.max(m, c.height_above_stock_mm), 0);
         const safeClearZ = Math.max(stock.safe_z_mm, Math.ceil(maxClampH + 4));
         const hasXYOverlap = clamps.some(
@@ -799,9 +848,14 @@ export default function App() {
             c.y_min_mm < stock.height_mm,
         );
         setStock((s) => ({ ...s, safe_z_mm: safeClearZ }));
-        if (hasXYOverlap) {
+        if (!clampsCustomized) {
+          // Placeholder default clamps were never customized by the user — reposition them cleanly outside the board!
+          setClamps(buildSafeSideClamps(stock.width_mm, stock.height_mm));
+          flashToast(`Auto-Fixed: Repositioned default clamps outside board edges & set Safe Z to ${safeClearZ}mm.`);
+        } else if (hasXYOverlap) {
+          // NEVER silently move user-customized clamps while real physical clamps stay on the table!
           flashToast(
-            `Raised Safe Z to ${safeClearZ}mm — physically move overlapping clamp(s) on your table & remove them in Clamps!`,
+            `Raised Safe Z to ${safeClearZ}mm — physically move overlapping clamp(s) on your table & update them in Clamps!`,
           );
         } else {
           flashToast(`Auto-Fixed: Raised Safe Z to ${safeClearZ}mm so rapids clear all clamps.`);
@@ -824,7 +878,7 @@ export default function App() {
         flashToast(`Auto-Fixed: Set carving depth to ${safeDepth.toFixed(1)}mm so 3.5mm solid board stays underneath.`);
       }
     },
-    [machine, stock, clamps, allTools, enableRoughing, roughTool, enableFinishing, finishTool, flashToast],
+    [machine, stock, clamps, clampsCustomized, allTools, enableRoughing, roughTool, enableFinishing, finishTool, flashToast],
   );
 
   const applyAutoFixAll = useCallback(() => {
@@ -836,8 +890,19 @@ export default function App() {
     if (roughFeeds.warnings.length > 0 || finishFeeds.warnings.length > 0) {
       setAggressiveness(0.35);
     }
-    flashToast('All safety warnings automatically resolved!');
-  }, [livePreflight, applyAutoFix, roughFeeds.warnings.length, finishFeeds.warnings.length, flashToast]);
+    const manualClampStillOverlaps =
+      clampsCustomized &&
+      clamps.some(
+        (c) =>
+          c.x_max_mm > 0 &&
+          c.x_min_mm < stock.width_mm &&
+          c.y_max_mm > 0 &&
+          c.y_min_mm < stock.height_mm,
+      );
+    if (!manualClampStillOverlaps) {
+      flashToast('All safety warnings automatically resolved!');
+    }
+  }, [livePreflight, applyAutoFix, roughFeeds.warnings.length, finishFeeds.warnings.length, clampsCustomized, clamps, stock.width_mm, stock.height_mm, flashToast]);
 
   // ==================== LAZY G-CODE (ONLY ON TAB 4!) ====================
   const gcode = useMemo(() => {
@@ -855,90 +920,268 @@ export default function App() {
     return postProcessPerToolFiles(projectName, camResult.toolpaths, stock, dialect, machine);
   }, [tab, projectName, camResult, stock, dialect, machine]);
 
-  // Generates TRUE full-resolution physical stepover (e.g. 0.13mm for tapered ball nose — zero corduroy ridges!) on export!
-  const handleExportProductionGcode = (splitPerTool: boolean) => {
-    setExportingFullRes(true);
-    window.setTimeout(async () => {
+  // Renders a TRUE 100% pure-G-code IRL 3D preview using Rust `cnc-verify` via `/api/preview/simulate`
+  const renderTrueGcodePreview = useCallback(
+    async (quality: 'high' | 'ultra', isAuto = false) => {
+      setPreviewQuality(quality);
+      if (!daemonConnected) {
+        if (!isAuto) {
+          flashToast('Start cnc-daemon (:7410) to run native Rust Pure-G-Code HQ/Ultra preview.');
+        }
+        return;
+      }
+      const reqId = ++previewReqIdRef.current;
+      previewAutoBlockedRef.current = false;
+      setGcodePreviewLoading(true);
+      setSimPlaying(false);
+      const t0 = performance.now();
       try {
-        const prod = runCamPipeline(targetRelief, stock, machine, clamps, {
-          ...camConfig,
-          fullResProduction: true,
+        const prodRelief = productionGridMax > GRID_RES ? normalSourceRelief : targetRelief;
+        const { prod, perToolFiles: workerFiles } = await runProductionCamAsync({
+          relief: prodRelief,
+          stock,
+          machine,
+          clamps,
+          cfg: {
+            ...camConfig,
+            fullResProduction: true,
+            productionGridMax,
+            skipFinalSurfaceSim: true,
+          },
+          projectName,
+          dialect,
+          includePerToolFiles: true,
         });
-        const blocking = prod.preflight.filter((c) => c.severity === 'fail');
-        if (
-          blocking.length &&
-          !(await askUser({
-            title: `Pre-flight found ${blocking.length} blocking problem(s)`,
-            body: blocking.map((c) => `• ${c.title}`).join('\n'),
-            confirmLabel: 'Export anyway',
-            danger: true,
-          }))
-        ) {
-          setCamResult(prod);
+        if (reqId !== previewReqIdRef.current) return;
+        if (!prod.toolpaths.length) {
+          previewAutoBlockedRef.current = true;
+          if (!isAuto) flashToast('Enable at least one carving pass to preview G-code.');
           return;
         }
-        const split = splitPerTool && prod.toolpaths.length > 1;
-        const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'carveforge';
-        const ext = dialect === 'linux_cnc' ? 'ngc' : dialect === 'mach34' ? 'tap' : 'nc';
-        const files = split
-          ? postProcessPerToolFiles(projectName, prod.toolpaths, stock, dialect, machine).map((f) => ({ filename: f.filename, gcode: f.gcode }))
-          : [{ filename: `${slug}_${dialect}_fullres.${ext}`, gcode: postProcessGcode(projectName, prod.toolpaths, stock, dialect, machine) }];
-        // Files leave CarveForge here, so run the same independent check the Start button uses (when the daemon is up).
-        // Per-tool files are each checked with the earlier files already cut, in the order they will run.
-        let checked = 'NOT checked — start cnc-daemon to run the independent checker before cutting.';
-        if (daemonConnected) {
-          try {
-            const failures: string[] = [];
-            let ran = 0;
-            for (let i = 0; i < files.length; i++) {
-              const pkg = await buildVerifyJob({
-                gcode: files[i].gcode,
-                relief: targetRelief,
-                stock,
-                toolpaths: prod.toolpaths,
-                clamps,
-                cfg: camConfig,
-                precedingGcode: files.slice(0, i).map((f) => f.gcode),
-                includeExpected: i === files.length - 1,
-              });
-              const vr = await fetch(`${DAEMON_URL}/api/verify`, { method: 'POST', headers: daemonHeaders(), body: JSON.stringify(pkg) });
-              if (!vr.ok) break;
-              const report: VerifyReport = await vr.json();
-              ran++;
-              if (!report.passed) failures.push(`${files[i].filename}: ${report.summary}`);
-            }
-            if (ran === files.length) {
-              if (
-                failures.length &&
-                !(await askUser({
-                  title: 'The independent checker did NOT pass this job',
-                  body: failures.join('\n\n'),
-                  confirmLabel: 'Export anyway',
-                  danger: true,
-                }))
-              )
-                return;
-              checked = failures.length ? 'checker FAILED (exported on request).' : 'checker passed.';
-            }
-          } catch {
-            /* daemon unreachable: export proceeds, marked as not checked */
-          }
+        const files = workerFiles ?? [];
+        if (!files.length) return;
+        const seenTools = new Map<number, Tool>();
+        for (const tp of prod.toolpaths) {
+          if (!seenTools.has(tp.tool.tool_number)) seenTools.set(tp.tool.tool_number, tp.tool);
         }
-        files.forEach((f, idx) => {
-          window.setTimeout(() => downloadText(f.filename, f.gcode), idx * 180);
+        const maxDim = quality === 'ultra' ? 1360 : 840;
+        const span = Math.max(stock.width_mm, stock.height_mm);
+        const cellMm = Math.max(0.08, Math.min(0.45, Math.round((span / maxDim) * 1000) / 1000));
+        const payload = {
+          gcode: files[files.length - 1].gcode,
+          preceding_gcode: files.slice(0, -1).map((f) => f.gcode),
+          stock: {
+            width_mm: stock.width_mm,
+            height_mm: stock.height_mm,
+            thickness_mm: stock.thickness_mm,
+            origin: stock.origin,
+          },
+          tools: [...seenTools.values()].map((t) => ({
+            tool_number: t.tool_number,
+            kind: t.kind,
+            diameter_mm: t.diameter_mm,
+            flute_length_mm: t.flute_length_mm,
+            name: t.name,
+          })),
+          clamps: [],
+          cell_mm: cellMm,
+          return_surface_max_dim: maxDim,
+        };
+        const resp = await fetch(`${DAEMON_URL}/api/preview/simulate`, {
+          method: 'POST',
+          headers: daemonHeaders(),
+          body: JSON.stringify(payload),
         });
+        if (reqId !== previewReqIdRef.current) return;
+        if (!resp.ok) {
+          throw new Error((await resp.text()) || `HTTP ${resp.status}`);
+        }
+        const report: VerifyReport = await resp.json();
+        if (reqId !== previewReqIdRef.current) return;
+        if (!report.carved_surface?.data_b64) {
+          throw new Error('Daemon did not return a carved surface — restart cnc-daemon to load the latest build.');
+        }
+        const data = decodeF32Base64(report.carved_surface.data_b64);
+        const surface: Heightfield = {
+          width: report.carved_surface.cols,
+          height: report.carved_surface.rows,
+          size_x_mm: stock.width_mm,
+          size_y_mm: stock.height_mm,
+          data,
+        };
+        const elapsedMs = Math.round(performance.now() - t0);
+        setGcodePreview({
+          surface,
+          roughSurface: prod.roughSurface,
+          quality,
+          moves: report.moves ?? 0,
+          cellMm: report.cell_mm ?? cellMm,
+          elapsedMs,
+          stale: false,
+        });
+        setPreviewStage('final');
+        setSimProgress(1.0);
+        setShowPreviewToolpaths(false);
         flashToast(
-          split
-            ? `Exported ${files.length} per-tool G-code files (re-zero Z between bits) — ${checked}`
-            : `Exported G-code (${files[0].gcode.split('\n').length.toLocaleString()} lines) — ${checked}`,
+          `Pure G-Code ${quality === 'ultra' ? 'Ultra IRL' : 'High'} preview ready (${surface.width}×${surface.height} in ${(elapsedMs / 1000).toFixed(1)}s).`,
         );
+      } catch (err) {
+        if (reqId !== previewReqIdRef.current) return;
+        previewAutoBlockedRef.current = true;
+        flashToast(`Pure G-Code preview failed: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
-        setExportingFullRes(false);
+        if (reqId === previewReqIdRef.current) {
+          setGcodePreviewLoading(false);
+        }
       }
-    }, 30);
+    },
+    [
+      daemonConnected,
+      productionGridMax,
+      normalSourceRelief,
+      targetRelief,
+      stock,
+      machine,
+      clamps,
+      camConfig,
+      projectName,
+      dialect,
+      flashToast,
+    ],
+  );
+
+  // Auto-run High G-Code (~840px IRL) whenever entering Tab 3 Finished Preview with cnc-daemon connected
+  useEffect(() => {
+    if (tab !== 'simulate' || previewMode !== 'finished' || !daemonConnected) return;
+    if (camDirty || camComputing || gcodePreviewLoading || previewAutoBlockedRef.current) return;
+    if (gcodePreview && !gcodePreview.stale) return;
+    // Always auto-refresh at fast High G-Code (~840px) so Tab 3 stays snappy; user can click Ultra IRL when desired
+    renderTrueGcodePreview('high', true);
+  }, [
+    tab,
+    previewMode,
+    daemonConnected,
+    camDirty,
+    camComputing,
+    gcodePreviewLoading,
+    gcodePreview,
+    renderTrueGcodePreview,
+  ]);
+
+  // Generates TRUE full-resolution physical stepover (e.g. 0.13mm for tapered ball nose — zero corduroy ridges!) off-thread on export!
+  const handleExportProductionGcode = async (splitPerTool: boolean) => {
+    setExportingFullRes(true);
+    try {
+      const prodRelief = productionGridMax > GRID_RES ? normalSourceRelief : targetRelief;
+      const { prod, perToolFiles: workerFiles, combinedGcode } = await runProductionCamAsync({
+        relief: prodRelief,
+        stock,
+        machine,
+        clamps,
+        cfg: {
+          ...camConfig,
+          fullResProduction: true,
+          productionGridMax,
+          skipFinalSurfaceSim: true,
+        },
+        projectName,
+        dialect,
+        includePerToolFiles: splitPerTool,
+        includeCombinedGcode: !splitPerTool,
+      });
+      const blocking = prod.preflight.filter((c) => c.severity === 'fail');
+      if (
+        blocking.length &&
+        !(await askUser({
+          title: `Pre-flight found ${blocking.length} blocking problem(s)`,
+          body: blocking.map((c) => `• ${c.title}`).join('\n'),
+          confirmLabel: 'Export anyway',
+          danger: true,
+        }))
+      ) {
+        setCamResult(prod);
+        return;
+      }
+      const split = splitPerTool && prod.toolpaths.length > 1;
+      const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'carveforge';
+      const ext = dialect === 'linux_cnc' ? 'ngc' : dialect === 'mach34' ? 'tap' : 'nc';
+      const files = split
+        ? (workerFiles ?? postProcessPerToolFiles(projectName, prod.toolpaths, stock, dialect, machine)).map((f) => ({
+            filename: f.filename,
+            gcode: f.gcode,
+          }))
+        : [
+            {
+              filename: `${slug}_${dialect}_fullres.${ext}`,
+              gcode: combinedGcode ?? postProcessGcode(projectName, prod.toolpaths, stock, dialect, machine),
+            },
+          ];
+      // Files leave CarveForge here, so run the same independent check the Start button uses (when the daemon is up).
+      // Per-tool files are each checked with the earlier files already cut, in the order they will run.
+      let checked = 'NOT checked — start cnc-daemon to run the independent checker before cutting.';
+      if (daemonConnected) {
+        try {
+          const failures: string[] = [];
+          let ran = 0;
+          for (let i = 0; i < files.length; i++) {
+            const pkg = await buildVerifyJob({
+              gcode: files[i].gcode,
+              relief: prodRelief,
+              stock,
+              toolpaths: prod.toolpaths,
+              clamps,
+              cfg: camConfig,
+              precedingGcode: files.slice(0, i).map((f) => f.gcode),
+              includeExpected: i === files.length - 1,
+            });
+            const vr = await fetch(`${DAEMON_URL}/api/verify`, { method: 'POST', headers: daemonHeaders(), body: JSON.stringify(pkg) });
+            if (!vr.ok) break;
+            const report: VerifyReport = await vr.json();
+            ran++;
+            if (!report.passed) failures.push(`${files[i].filename}: ${report.summary}`);
+          }
+          if (ran === files.length) {
+            if (
+              failures.length &&
+              !(await askUser({
+                title: 'The independent checker did NOT pass this job',
+                body: failures.join('\n\n'),
+                confirmLabel: 'Export anyway',
+                danger: true,
+              }))
+            )
+              return;
+            checked = failures.length ? 'checker FAILED (exported on request).' : 'checker passed.';
+          }
+        } catch {
+          /* daemon unreachable: export proceeds, marked as not checked */
+        }
+      }
+      files.forEach((f, idx) => {
+        window.setTimeout(() => downloadText(f.filename, f.gcode), idx * 180);
+      });
+      flashToast(
+        split
+          ? `Exported ${files.length} per-tool G-code files (re-zero Z between bits) — ${checked}`
+          : `Exported G-code (${files[0].gcode.split('\n').length.toLocaleString()} lines) — ${checked}`,
+      );
+    } finally {
+      setExportingFullRes(false);
+    }
   };
 
-  const toolpaths = camResult?.toolpaths ?? [];
+  // Stable identities: the 3D viewport rebuilds meshes when these change, so a fresh [] / {} on every render
+  // (machine status arrives ~5x a second) made it redo ~150k vertices and the shadow map each time.
+  const toolpaths = useMemo(() => camResult?.toolpaths ?? NO_TOOLPATHS, [camResult]);
+  const viewportSvgOverlay = useMemo(
+    () => (svgDoc && svgCarve.enabled ? { doc: svgDoc, marginMm: svgCarve.marginMm } : null),
+    [svgDoc, svgCarve.enabled, svgCarve.marginMm],
+  );
+  const [wpX, wpY, wpZ] = machineStatus.work_pos;
+  const viewportHeadPos = useMemo<[number, number, number] | null>(
+    () => (tab === 'machine' ? [wpX, wpY, wpZ] : null),
+    [tab, wpX, wpY, wpZ],
+  );
   const totalEstSeconds = useMemo(
     () => toolpaths.reduce((a, b) => a + b.estimated_seconds, 0),
     [toolpaths],
@@ -965,36 +1208,36 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [simPlaying, simSpeed]);
 
-  // Aspect-Ratio-Aware Stock Resizing (No stretching/skewing when locked; NEVER silently overwrites user clamps!)
+  // Direct physical stock sizing — your board dimensions are NEVER silently overwritten when loading artwork!
+  // Default placeholder side clamps follow the new board edges automatically until the user customizes clamps.
   const updateStockWidth = (newW: number) => {
-    setStock((s) => {
-      const nextH = lockAspect ? Math.max(10, Math.round((newW / Math.max(0.1, aspectRatio)) * 2) / 2) : s.height_mm;
-      if (!lockAspect) setAspectRatio(newW / Math.max(1, s.height_mm));
-      return { ...s, width_mm: newW, height_mm: nextH };
-    });
+    setStock((s) => ({ ...s, width_mm: newW }));
+    if (!clampsCustomized) setClamps(buildSafeSideClamps(newW, stock.height_mm));
   };
 
   const updateStockHeight = (newH: number) => {
-    setStock((s) => {
-      const nextW = lockAspect ? Math.max(10, Math.round(newH * aspectRatio * 2) / 2) : s.width_mm;
-      if (!lockAspect) setAspectRatio(s.width_mm / Math.max(1, newH));
-      return { ...s, width_mm: nextW, height_mm: newH };
-    });
+    setStock((s) => ({ ...s, height_mm: newH }));
+    if (!clampsCustomized) setClamps(buildSafeSideClamps(stock.width_mm, newH));
   };
 
+  // Optional 1-click helper for makers who haven't cut their blank yet and want board proportions to match the artwork
   const snapToImageAspect = () => {
-    const base = layers.find((l) => l.visible) ?? layers[0];
-    if (!base) return;
-    const nw = base.naturalWidth ?? base.width;
-    const nh = base.naturalHeight ?? base.height;
-    const ratio = nw / Math.max(1, nh);
-    setAspectRatio(ratio);
-    setLockAspect(true);
+    let ratio = 1;
+    if (svgDoc && svgCarve.enabled && svgDoc.naturalWidth > 0 && svgDoc.naturalHeight > 0) {
+      ratio = svgDoc.naturalWidth / svgDoc.naturalHeight;
+    } else {
+      const base = layers.find((l) => l.visible) ?? layers[0];
+      if (!base) return;
+      const nw = base.naturalWidth ?? base.width;
+      const nh = base.naturalHeight ?? base.height;
+      ratio = nw / Math.max(1, nh);
+    }
     const maxSide = Math.max(stock.width_mm, stock.height_mm);
     const newW = ratio >= 1 ? maxSide : Math.round(maxSide * ratio * 2) / 2;
     const newH = ratio >= 1 ? Math.round((maxSide / ratio) * 2) / 2 : maxSide;
     setStock((s) => ({ ...s, width_mm: newW, height_mm: newH }));
-    flashToast(`Snapped board to original image ratio (${fmtDim(newW)} × ${fmtDim(newH)}).`);
+    if (!clampsCustomized) setClamps(buildSafeSideClamps(newW, newH));
+    flashToast(`Resized board to match artwork proportions (${fmtDim(newW)} × ${fmtDim(newH)}).`);
   };
 
   // Load an SVG directly for 2.5D Vector Carving (V-Carve / Pocket / Profile) OR 3D Relief Puffing!
@@ -1006,13 +1249,6 @@ export default function App() {
   ) => {
     try {
       const parsed = await parseSvgDocument(name, svgText, islandMode);
-      const ratio = parsed.naturalWidth / Math.max(1, parsed.naturalHeight);
-      setAspectRatio(ratio);
-      setLockAspect(true);
-      const maxSide = Math.max(stock.width_mm, stock.height_mm);
-      const newW = ratio >= 1 ? maxSide : Math.round(maxSide * ratio * 2) / 2;
-      const newH = ratio >= 1 ? Math.round((maxSide / ratio) * 2) / 2 : maxSide;
-      setStock((s) => ({ ...s, width_mm: newW, height_mm: newH }));
 
       if (mode === 'vector_25d') {
         setSvgDoc(parsed);
@@ -1021,7 +1257,9 @@ export default function App() {
         setEnableFinishing(false);
         setLayers((ls) => ls.map((l) => ({ ...l, visible: false })));
         setProjectName(`${parsed.name} (SVG)`);
-        flashToast(`Loaded SVG "${parsed.name}" (${parsed.polylines.length} paths • ${parsed.detectedRule})`);
+        flashToast(
+          `Loaded SVG "${parsed.name}" — fitted inside your ${fmtDim(stock.width_mm)} × ${fmtDim(stock.height_mm)} board.`,
+        );
       } else {
         const profile: SvgPuffProfile = 'dome';
         const puffed = buildPuffedReliefFromEdt(
@@ -1121,20 +1359,19 @@ export default function App() {
       setLayers((prev) => (replaceBase ? [newLayer] : [...prev, newLayer]));
 
       // Preserve 100% of 16-bit/32-bit detail (zero smoothing); use 1 pass only for 8-bit images
-      setModifiers((m) => ({ ...m, smooth_iterations: decoded.bitDepth >= 16 ? 0 : 1 }));
+      setModifiers((m) => ({
+        ...m,
+        smooth_iterations: decoded.bitDepth >= 16 ? 0 : 1,
+        preserve_aspect: true,
+      }));
 
-      if (replaceBase && decoded.naturalWidth > 0 && decoded.naturalHeight > 0) {
-        const ratio = decoded.naturalWidth / decoded.naturalHeight;
-        setAspectRatio(ratio);
-        setLockAspect(true);
-        const maxSide = Math.max(stock.width_mm, stock.height_mm);
-        const newW = ratio >= 1 ? maxSide : Math.round(maxSide * ratio * 2) / 2;
-        const newH = ratio >= 1 ? Math.round((maxSide / ratio) * 2) / 2 : maxSide;
-        setStock((s) => ({ ...s, width_mm: newW, height_mm: newH }));
+      if (replaceBase) {
         setProjectName(newLayer.name);
       }
 
-      flashToast(`Loaded "${file.name}" (${label} — aspect locked)`);
+      flashToast(
+        `Loaded "${file.name}" (${label}) — fitted at true proportions on your ${fmtDim(stock.width_mm)} × ${fmtDim(stock.height_mm)} board.`,
+      );
     } catch (err) {
       flashToast(`Import error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1162,8 +1399,6 @@ export default function App() {
     setLayers((prev) => (addAsLayer ? [...prev, layer] : [layer]));
     if (!addAsLayer) {
       setProjectName(`${label} Relief`);
-      setAspectRatio(1.0);
-      setStock((s) => ({ ...s, width_mm: 200, height_mm: 200 }));
     }
   };
 
@@ -1464,23 +1699,35 @@ export default function App() {
 
     setExportingFullRes(true);
     try {
-      const prod = runCamPipeline(targetRelief, stock, machine, clamps, {
-        ...camConfig,
-        fullResProduction: true,
+      const prodRelief = productionGridMax > GRID_RES ? normalSourceRelief : targetRelief;
+      const { prod, combinedGcode } = await runProductionCamAsync({
+        relief: prodRelief,
+        stock,
+        machine,
+        clamps,
+        cfg: {
+          ...camConfig,
+          fullResProduction: true,
+          productionGridMax,
+          skipFinalSurfaceSim: true,
+        },
+        projectName,
+        dialect,
+        includeCombinedGcode: true,
       });
       if (prod.preflight.some((c) => c.severity === 'fail')) {
         flashToast('Full-res pre-flight safety check found a blocking issue — job aborted!');
         setCamResult(prod);
         return;
       }
-      const fullResGcode = postProcessGcode(projectName, prod.toolpaths, stock, dialect, machine);
+      const fullResGcode = combinedGcode ?? postProcessGcode(projectName, prod.toolpaths, stock, dialect, machine);
       if (!fullResGcode) return;
 
       if (usingDaemon) {
         // GRBL has no tool changer: a job with several bits runs one checked file per bit, with a guided bit
         // change and Z re-zero in between.
         const stages = splitStages(prod.toolpaths);
-        const snap: JobSnapshot = { relief: targetRelief, stock, toolpaths: prod.toolpaths, clamps, cfg: camConfig };
+        const snap: JobSnapshot = { relief: prodRelief, stock, toolpaths: prod.toolpaths, clamps, cfg: camConfig };
         if (stages.length > 1) {
           const ok = await askUser({
             title: `This job uses ${stages.length} bits`,
@@ -1526,15 +1773,15 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 select-none">
       {/* TOP STUDIO HEADER */}
-      <header className="h-13 shrink-0 border-b border-slate-800/90 bg-slate-900/90 backdrop-blur px-4 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center shadow-lg shadow-amber-500/20">
-            <Cpu className="w-4.5 h-4.5 text-slate-950 stroke-[2.4]" />
+      <header className="h-13 shrink-0 border-b border-slate-800/90 bg-slate-900/90 backdrop-blur px-2.5 xl:px-4 flex items-center justify-between gap-2 xl:gap-3 overflow-x-auto">
+        <div className="flex items-center gap-2 xl:gap-3 min-w-0 shrink">
+          <div className="w-8 h-8 shrink-0 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center">
+            <Cpu className="w-4.5 h-4.5 text-amber-300 stroke-[2.2]" />
           </div>
-          <div className="leading-tight">
-            <div className="flex items-center gap-2">
-              <span className="font-bold tracking-tight text-sm text-white">CarveForge</span>
-              <span className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+          <div className="leading-tight min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="font-bold tracking-tight text-sm text-white whitespace-nowrap">CarveForge</span>
+              <span className="hidden xl:inline text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                 MIT
               </span>
             </div>
@@ -1542,7 +1789,7 @@ export default function App() {
               value={projectName}
               onChange={(e) => setProjectName(e.target.value)}
               onDragStart={(e) => e.preventDefault()}
-              className="bg-transparent text-[11px] text-slate-400 hover:text-slate-200 focus:text-white focus:outline-none w-28 xl:w-44 truncate select-text"
+              className="bg-transparent text-[11px] text-slate-400 hover:text-slate-200 focus:text-white focus:outline-none w-20 lg:w-28 xl:w-44 truncate select-text"
               title="Edit Project Name"
             />
           </div>
@@ -1552,7 +1799,7 @@ export default function App() {
         <nav className="flex items-center gap-1 bg-slate-950/80 p-1 rounded-xl border border-slate-800 shrink-0">
           {(
             [
-              { id: 'relief', short: '1. Relief', full: '1. Relief & Board', icon: Layers },
+              { id: 'relief', short: '1. Board', full: '1. Board & Design', icon: Layers },
               { id: 'cam', short: '2. Bits', full: '2. Bits & Paths', icon: Wrench },
               { id: 'simulate', short: '3. Preview', full: '3. 3D Preview', icon: Eye },
               { id: 'machine', short: '4. Export', full: '4. Export & Run', icon: Activity },
@@ -1688,16 +1935,252 @@ export default function App() {
       <div className="flex-1 flex min-h-0">
         {/* LEFT WORKSPACE PANEL */}
         <aside className="w-[356px] xl:w-[390px] shrink-0 border-r border-slate-800 bg-slate-900/65 flex flex-col min-h-0">
-          <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            {/* ==================== TAB 1: RELIEF & BOARD ==================== */}
+          <div ref={sidebarScrollRef} className="flex-1 overflow-y-auto p-4 space-y-4">
+            {/* ==================== TAB 1: BOARD & DESIGN ==================== */}
             {tab === 'relief' && (
               <>
-                {/* Upload 16-bit PNG or STL */}
+                {/* 1. YOUR BOARD & MATERIAL FIRST (fixed physical canvas — never silently overwritten on upload!) */}
+                <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                      <Box className="w-3.5 h-3.5 text-amber-400" />
+                      1. Your Board & Material
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={snapToImageAspect}
+                      title="Optional: resize your board dimensions to match the artwork's aspect ratio"
+                      className="text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 cursor-pointer transition-colors"
+                    >
+                      Fit Board to Art
+                    </button>
+                  </div>
+
+                  {/* Direct physical tape-measure dimensions — Width & Height edit independently! */}
+                  <div className="grid grid-cols-3 gap-2 text-xs">
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400">Width X ({unit})</span>
+                      <NumericInput
+                        valueMm={stock.width_mm}
+                        onCommitMm={updateStockWidth}
+                        minMm={20}
+                        maxMm={2400}
+                        unitDivisor={unitDivisor}
+                        decimals={unitDecimals}
+                        ariaLabel="Stock Width"
+                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400">Height Y ({unit})</span>
+                      <NumericInput
+                        valueMm={stock.height_mm}
+                        onCommitMm={updateStockHeight}
+                        minMm={20}
+                        maxMm={2400}
+                        unitDivisor={unitDivisor}
+                        decimals={unitDecimals}
+                        ariaLabel="Stock Height"
+                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400">Thickness ({unit})</span>
+                      <NumericInput
+                        valueMm={stock.thickness_mm}
+                        onCommitMm={(v) => setStock((s) => ({ ...s, thickness_mm: v }))}
+                        minMm={4}
+                        maxMm={150}
+                        unitDivisor={unitDivisor}
+                        decimals={unitDecimals}
+                        ariaLabel="Stock Thickness"
+                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">Stock Material</span>
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {material.surface_speed_m_min} m/min • {material.category}
+                      </span>
+                    </div>
+
+                    {/* Compact 2-level Material Picker: Category pills -> Species/Type selector */}
+                    <div className="grid grid-cols-4 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                      {(
+                        [
+                          ['Wood', 'Wood'],
+                          ['Plastic', 'Plastics'],
+                          ['Metal', 'Metals'],
+                          ['Foam', 'Foam'],
+                        ] as Array<[MaterialPreset['category'], string]>
+                      ).map(([cat, label]) => {
+                        const active = material.category === cat;
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            onClick={() => {
+                              if (material.category !== cat) {
+                                const first = DEFAULT_MATERIALS.find((m) => m.category === cat);
+                                if (first) setStock((s) => ({ ...s, material_id: first.id }));
+                              }
+                            }}
+                            className={`py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
+                                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
+                      {DEFAULT_MATERIALS.filter((m) => m.category === material.category).map((mat) => (
+                        <button
+                          key={mat.id}
+                          type="button"
+                          onClick={() => setStock((s) => ({ ...s, material_id: mat.id }))}
+                          className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-left text-[11px] cursor-pointer transition-colors ${
+                            stock.material_id === mat.id
+                              ? 'bg-slate-800 border-amber-500/60 text-white'
+                              : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                          }`}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full shrink-0 border border-white/20"
+                            style={{ backgroundColor: mat.color_hex }}
+                          />
+                          <span className="truncate">{mat.name.split('(')[0].trim()}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {material.woodShader && (
+                      <div className="flex items-center justify-between pt-1 text-[11px]">
+                        <span className="text-slate-400">Wood Finish Preview</span>
+                        <div className="flex gap-1 bg-slate-950 p-0.5 rounded-md border border-slate-800">
+                          {(
+                            [
+                              ['raw', 'Raw Wood'],
+                              ['satin', 'Satin Oil'],
+                            ] as const
+                          ).map(([f, lbl]) => (
+                            <button
+                              key={f}
+                              type="button"
+                              onClick={() => setWoodFinish(f)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
+                                woodFinish === f
+                                  ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
+                                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800 text-xs">
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400 flex items-center">
+                        Zero Point (0,0,0)
+                        <InfoTooltip topic="wcs_origin" />
+                      </span>
+                      <select
+                        value={stock.origin}
+                        onChange={(e) => setStock((s) => ({ ...s, origin: e.target.value as OriginMode }))}
+                        className="mt-0.5 w-full text-[11px] bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-200"
+                      >
+                        <option value="top_front_left">Front-Left Top</option>
+                        <option value="top_center">Center Top</option>
+                        <option value="spoilboard_bottom_left">Table Bottom-Left</option>
+                      </select>
+                    </label>
+                    <label className="block">
+                      <span className="text-[10px] text-slate-400">Safe Lift Height ({unit})</span>
+                      <NumericInput
+                        valueMm={stock.safe_z_mm}
+                        onCommitMm={(v) => setStock((s) => ({ ...s, safe_z_mm: v }))}
+                        minMm={3}
+                        maxMm={100}
+                        unitDivisor={unitDivisor}
+                        decimals={unitDecimals}
+                        ariaLabel="Safe Retract Z"
+                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
+                      />
+                    </label>
+                  </div>
+
+                  {/* Hold-Down Clamps Management */}
+                  <div className="pt-2 border-t border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] text-slate-300 flex items-center">
+                        Hold-Down Clamps ({clamps.length})
+                        <InfoTooltip topic="clamps" />
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => setShowClamps((v) => !v)}
+                          className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 cursor-pointer"
+                        >
+                          {showClamps ? 'Hide' : 'Show'}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setClamps(buildSafeSideClamps(stock.width_mm, stock.height_mm));
+                            setClampsCustomized(false);
+                            flashToast('Reset clamps cleanly outside board edges.');
+                          }}
+                          className="text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 cursor-pointer"
+                        >
+                          Safe Reset
+                        </button>
+                      </div>
+                    </div>
+
+                    {clamps.length > 0 && (
+                      <div className="space-y-1">
+                        {clamps.map((c) => (
+                          <div
+                            key={c.id}
+                            className="flex items-center justify-between text-[11px] bg-slate-950/70 border border-slate-800 rounded px-2 py-1"
+                          >
+                            <span className="text-slate-300 truncate">{c.name}</span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[10px] font-mono text-slate-500">H:{fmtDim(c.height_above_stock_mm)}</span>
+                              <button
+                                onClick={() => {
+                                  setClamps((cs) => cs.filter((x) => x.id !== c.id));
+                                  setClampsCustomized(true);
+                                }}
+                                className="text-slate-500 hover:text-red-400 cursor-pointer"
+                                title="Remove clamp"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </section>
+
+                {/* 2. ADD YOUR DESIGN (Depth Map, SVG, or STL — fits cleanly inside your real board!) */}
                 <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
                   <div className="flex items-center justify-between">
                     <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
                       <Upload className="w-3.5 h-3.5 text-amber-400" />
-                      1. Drop Depth Map, SVG, or STL
+                      2. Add Design
                     </h2>
                     <span className="text-[10px] text-emerald-400 font-medium">PNG • SVG • STL</span>
                   </div>
@@ -1709,7 +2192,6 @@ export default function App() {
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
-                      // Main import box opens a clean new base model (updates title & aspect ratio cleanly!)
                       if (f) handleFileUpload(f, true);
                       e.target.value = '';
                     }}
@@ -1731,18 +2213,18 @@ export default function App() {
                       <span className="text-cyan-300">SolidCraft STL</span>
                     </p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Carve SVGs directly (V-Carve / Pocket / Profile) or puff into 3D relief
+                      Fits centered inside your board at true proportions — never resizes your stock
                     </p>
                   </div>
 
                   {/* Dedicated Sign & SVG Studio Launcher + Active SVG Island Controls */}
-                  <div className="rounded-lg bg-purple-950/25 border border-purple-500/30 p-2.5 space-y-2">
+                  <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <button
                         onClick={() => setShowSignStudio(true)}
-                        className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 border border-purple-400/50 text-purple-100 text-[11px] font-semibold cursor-pointer"
+                        className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-[11px] font-semibold cursor-pointer transition-colors"
                       >
-                        <Type className="w-3.5 h-3.5 text-purple-300" />
+                        <Type className="w-3.5 h-3.5 text-amber-300" />
                         Create Text / Sign SVG...
                       </button>
                       {svgDoc && (
@@ -1786,7 +2268,6 @@ export default function App() {
                             Puff to 3D
                           </button>
                         </div>
-                        {/* Island & Carve Region Switcher (solves nested contours, white islands, or inverted cuts!) */}
                         <div className="flex items-center gap-1">
                           <span className="text-[10px] text-slate-400 mr-0.5">Islands:</span>
                           {(
@@ -1816,7 +2297,7 @@ export default function App() {
 
                   <div>
                     <div className="text-[11px] text-slate-400 mb-1.5">Or practice with a built-in sample:</div>
-                    <div className="grid grid-cols-2 gap-1.5">
+                    <div className="grid grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-0.5">
                       {(
                         [
                           ['celtic_medallion', 'Celtic Medallion'],
@@ -2024,12 +2505,33 @@ export default function App() {
                   </div>
                 </section>
 
-                {/* Carving Depth & Cleanup */}
+                {/* 3. CARVE DEPTH, FIT & CLEANUP */}
                 <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-                    2. Carving Depth & Cleanup
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                      3. Carve Depth & Fit
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setModifiers((m) => ({ ...m, preserve_aspect: m.preserve_aspect === false }))
+                      }
+                      title="Keep your artwork's true proportions inside any rectangular board (or stretch edge-to-edge)"
+                      className={`flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded border cursor-pointer ${
+                        modifiers.preserve_aspect !== false
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : 'bg-slate-800 border-slate-700 text-slate-400'
+                      }`}
+                    >
+                      {modifiers.preserve_aspect !== false ? (
+                        <Link2 className="w-3 h-3" />
+                      ) : (
+                        <Link2Off className="w-3 h-3" />
+                      )}
+                      {modifiers.preserve_aspect !== false ? 'True Aspect' : 'Stretch to Fit'}
+                    </button>
+                  </div>
 
                   <div className="space-y-3 text-xs">
                     <div>
@@ -2063,6 +2565,54 @@ export default function App() {
                             Auto-Fix
                           </button>
                         )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between mb-1">
+                        <span className="text-slate-300">Design Scale on Board</span>
+                        <span className="font-mono text-slate-300">{modifiers.design_scale_pct ?? 100}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={40}
+                        max={100}
+                        step={2}
+                        value={modifiers.design_scale_pct ?? 100}
+                        onChange={(e) =>
+                          setModifiers((m) => ({ ...m, design_scale_pct: parseInt(e.target.value) }))
+                        }
+                        className="w-full"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-slate-300"
+                        title="Keep untouched wood flat at Z=0 (recommended) or plane the surrounding board down to the artwork's background floor"
+                      >
+                        Outside Design
+                      </span>
+                      <div className="flex items-center rounded-md bg-slate-950 border border-slate-800 p-0.5 text-[10px]">
+                        {(
+                          [
+                            ['flush_top', 'Keep Board Flat'],
+                            ['match_art', 'Carve Whole Board'],
+                          ] as const
+                        ).map(([mode, lbl]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => setModifiers((m) => ({ ...m, outside_mode: mode }))}
+                            className={`px-2 py-0.5 rounded font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                              (modifiers.outside_mode ?? 'flush_top') === mode
+                                ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                            }`}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
                       </div>
                     </div>
 
@@ -2174,184 +2724,6 @@ export default function App() {
                     </div>
                   </div>
                 </section>
-
-                {/* Board Size (with Aspect Ratio Lock!), Material & Clamps */}
-                <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                      <Box className="w-3.5 h-3.5 text-emerald-400" />
-                      3. Your Board Size & Material
-                    </h2>
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => setLockAspect((l) => !l)}
-                        title="Keep Width & Height proportional so your image never stretches"
-                        className={`flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded border cursor-pointer ${
-                          lockAspect
-                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                            : 'bg-slate-800 border-slate-700 text-slate-400'
-                        }`}
-                      >
-                        {lockAspect ? <Link2 className="w-3 h-3" /> : <Link2Off className="w-3 h-3" />}
-                        {lockAspect ? 'Ratio Locked' : 'Free Stretch'}
-                      </button>
-                      <button
-                        onClick={snapToImageAspect}
-                        title="Snap board dimensions back to your image's true aspect ratio"
-                        className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                      >
-                        Fit
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Friction-free NumericInput boxes — type "200" cleanly, commits on Enter or Blur! */}
-                  <div className="grid grid-cols-3 gap-2 text-xs">
-                    <label className="block">
-                      <span className="text-[10px] text-slate-400">Width X ({unit})</span>
-                      <NumericInput
-                        valueMm={stock.width_mm}
-                        onCommitMm={updateStockWidth}
-                        minMm={20}
-                        maxMm={2400}
-                        unitDivisor={unitDivisor}
-                        decimals={unitDecimals}
-                        ariaLabel="Stock Width"
-                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="text-[10px] text-slate-400">Height Y ({unit})</span>
-                      <NumericInput
-                        valueMm={stock.height_mm}
-                        onCommitMm={updateStockHeight}
-                        minMm={20}
-                        maxMm={2400}
-                        unitDivisor={unitDivisor}
-                        decimals={unitDecimals}
-                        ariaLabel="Stock Height"
-                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
-                      />
-                    </label>
-                    <label className="block">
-                      <span className="text-[10px] text-slate-400">Thickness ({unit})</span>
-                      <NumericInput
-                        valueMm={stock.thickness_mm}
-                        onCommitMm={(v) => setStock((s) => ({ ...s, thickness_mm: v }))}
-                        minMm={4}
-                        maxMm={150}
-                        unitDivisor={unitDivisor}
-                        decimals={unitDecimals}
-                        ariaLabel="Stock Thickness"
-                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
-                      />
-                    </label>
-                  </div>
-
-                  <div>
-                    <div className="text-[11px] text-slate-400 mb-1.5">What material are you carving?</div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      {DEFAULT_MATERIALS.map((mat) => (
-                        <button
-                          key={mat.id}
-                          onClick={() => setStock((s) => ({ ...s, material_id: mat.id }))}
-                          className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border text-left text-[11px] cursor-pointer transition-colors ${
-                            stock.material_id === mat.id
-                              ? 'bg-slate-800 border-amber-500/60 text-white'
-                              : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:border-slate-700'
-                          }`}
-                        >
-                          <span
-                            className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/20"
-                            style={{ backgroundColor: mat.color_hex }}
-                          />
-                          <span className="truncate">{mat.name.split('(')[0].trim()}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800 text-xs">
-                    <label className="block">
-                      <span className="text-[10px] text-slate-400 flex items-center">
-                        Zero Point (0,0,0)
-                        <InfoTooltip topic="wcs_origin" />
-                      </span>
-                      <select
-                        value={stock.origin}
-                        onChange={(e) => setStock((s) => ({ ...s, origin: e.target.value as OriginMode }))}
-                        className="mt-0.5 w-full text-[11px] bg-slate-950 border border-slate-700 rounded px-2 py-1.5 text-slate-200"
-                      >
-                        <option value="top_front_left">Front-Left Top</option>
-                        <option value="top_center">Center Top</option>
-                        <option value="spoilboard_bottom_left">Table Bottom-Left</option>
-                      </select>
-                    </label>
-                    <label className="block">
-                      <span className="text-[10px] text-slate-400">Safe Lift Height ({unit})</span>
-                      <NumericInput
-                        valueMm={stock.safe_z_mm}
-                        onCommitMm={(v) => setStock((s) => ({ ...s, safe_z_mm: v }))}
-                        minMm={3}
-                        maxMm={100}
-                        unitDivisor={unitDivisor}
-                        decimals={unitDecimals}
-                        ariaLabel="Safe Retract Z"
-                        className="mt-0.5 w-full bg-slate-950 border border-slate-700 focus:border-amber-400 focus:outline-none rounded px-2 py-1.5 font-mono text-xs text-slate-100"
-                      />
-                    </label>
-                  </div>
-
-                  {/* Hold-Down Clamps Management */}
-                  <div className="pt-2 border-t border-slate-800 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] text-slate-300 flex items-center">
-                        Hold-Down Clamps ({clamps.length})
-                        <InfoTooltip topic="clamps" />
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => setShowClamps((v) => !v)}
-                          className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 cursor-pointer"
-                        >
-                          {showClamps ? 'Hide' : 'Show'}
-                        </button>
-                        <button
-                          onClick={() => {
-                            setClamps(buildSafeSideClamps(stock.width_mm, stock.height_mm));
-                            flashToast('Reset clamps cleanly outside board edges.');
-                          }}
-                          className="text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 cursor-pointer"
-                        >
-                          Safe Reset
-                        </button>
-                      </div>
-                    </div>
-
-                    {clamps.length > 0 && (
-                      <div className="space-y-1">
-                        {clamps.map((c) => (
-                          <div
-                            key={c.id}
-                            className="flex items-center justify-between text-[11px] bg-slate-950/70 border border-slate-800 rounded px-2 py-1"
-                          >
-                            <span className="text-slate-300 truncate">{c.name}</span>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="text-[10px] font-mono text-slate-500">H:{fmtDim(c.height_above_stock_mm)}</span>
-                              <button
-                                onClick={() => setClamps((cs) => cs.filter((x) => x.id !== c.id))}
-                                className="text-slate-500 hover:text-red-400 cursor-pointer"
-                                title="Remove clamp"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </section>
               </>
             )}
 
@@ -2367,9 +2739,9 @@ export default function App() {
                     <div className="flex items-center gap-1.5">
                       <button
                         onClick={() => setShowToolCrib(true)}
-                        className="flex items-center gap-1 text-[10px] font-semibold px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 cursor-pointer"
+                        className="flex items-center gap-1 whitespace-nowrap shrink-0 text-[10px] font-semibold px-2 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 cursor-pointer"
                       >
-                        <Plus className="w-3 h-3" /> Custom Bits ({allTools.length})
+                        <Plus className="w-3 h-3 shrink-0" /> Custom Bits ({allTools.length})
                       </button>
                       <InfoTooltip topic="chipload" />
                     </div>
@@ -2712,12 +3084,18 @@ export default function App() {
                         <div>
                           <div className="flex justify-between mb-1">
                             <span className="text-slate-400 flex items-center">
-                              Detail Quality
+                              Finish Stepover
                               <InfoTooltip topic="stepover" />
                             </span>
-                            <span className="font-mono text-cyan-300">
-                              {customFinishStepover ?? finishFeeds.stepover_pct}%
-                            </span>
+                            {(() => {
+                              const pct = customFinishStepover ?? finishFeeds.stepover_pct;
+                              const tier = pct <= 10 ? 'Ultra' : pct <= 15 ? 'Fine' : pct <= 20 ? 'Std' : 'Fast';
+                              return (
+                                <span className="font-mono text-cyan-300 whitespace-nowrap">
+                                  {pct}% ({tier})
+                                </span>
+                              );
+                            })()}
                           </div>
                           <input
                             type="range"
@@ -2728,6 +3106,10 @@ export default function App() {
                             onChange={(e) => setCustomFinishStepover(parseInt(e.target.value))}
                             className="w-full"
                           />
+                          <div className="flex justify-between text-[9px] text-slate-500 mt-0.5">
+                            <span>Smoother</span>
+                            <span>Faster</span>
+                          </div>
                         </div>
                         <div>
                           <div className="flex justify-between mb-1">
@@ -2749,10 +3131,43 @@ export default function App() {
                               </button>
                             ))}
                           </div>
+                          <div className="text-[9px] text-slate-500 mt-1">Match grain direction to reduce tear-out</div>
                         </div>
                       </div>
 
-                      <div className="rounded-lg bg-cyan-950/35 border border-cyan-500/30 p-2.5 space-y-2">
+                      <div className="space-y-1 pt-0.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] text-slate-400">G-Code Detail Grid</span>
+                          <div className="flex gap-1">
+                            {(
+                              [
+                                [420, 'Std'],
+                                [768, 'Fine'],
+                                [1024, 'Museum'],
+                              ] as const
+                            ).map(([res, lbl]) => (
+                              <button
+                                key={res}
+                                type="button"
+                                onClick={() => setProductionGridMax(res)}
+                                title={`Compute production G-code from a ${res}px relief heightfield`}
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium border cursor-pointer transition-colors ${
+                                  productionGridMax === res
+                                    ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                                    : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-slate-200'
+                                }`}
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          Sets actual exported G-code detail (Tab 3 sets preview clarity)
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2.5 space-y-2">
                         <label className="flex items-center justify-between cursor-pointer">
                           <span className="text-xs font-medium text-cyan-200 flex items-center gap-1.5">
                             <input
@@ -2766,10 +3181,21 @@ export default function App() {
                           </span>
                           {restOp && restOp.rest_savings_pct > 0 && (
                             <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                              -{restOp.rest_savings_pct}% time
+                              -{restOp.rest_savings_pct}% area
                             </span>
                           )}
                         </label>
+                        {enableRestMachining && enableRoughing && (
+                          <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer pt-0.5">
+                            <input
+                              type="checkbox"
+                              checked={restClearFlatFloor}
+                              onChange={(e) => setRestClearFlatFloor(e.target.checked)}
+                              className="rounded"
+                            />
+                            <span>Let roughing bit finish flat background (0mm floor skin)</span>
+                          </label>
+                        )}
                         {machinistMode && enableRestMachining && (
                           <div className="space-y-1">
                             <div className="flex justify-between text-[11px] text-slate-400">
@@ -2785,7 +3211,7 @@ export default function App() {
                               onChange={(e) => setRestThresholdMm(parseFloat(e.target.value))}
                               className="w-full"
                             />
-                            {enableRoughing && roughAllowanceMm > 0 && restThresholdMm >= roughAllowanceMm && (
+                            {enableRoughing && !restClearFlatFloor && roughAllowanceMm > 0 && restThresholdMm >= roughAllowanceMm && (
                               <div className="text-[10px] text-amber-300">
                                 ⚠ Threshold ≥ roughing skin ({roughAllowanceMm.toFixed(2)}mm) will skip finishing rough-cut areas! Keep below {(roughAllowanceMm * 0.6).toFixed(2)}mm.
                               </div>
@@ -2844,114 +3270,335 @@ export default function App() {
             {/* ==================== TAB 3: 3D PREVIEW & SAFETY GATE ==================== */}
             {tab === 'simulate' && (
               <>
-                <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                    Watch Virtual Cut Playback
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <button
-                      onClick={() => {
-                        if (simProgress >= 0.99) setSimProgress(0);
-                        setSimPlaying((p) => !p);
-                      }}
-                      className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs cursor-pointer"
-                    >
-                      {simPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                      {simPlaying ? 'Pause Cut' : simProgress >= 0.99 ? 'Replay Cut' : 'Play Simulation'}
-                    </button>
-                    <button
-                      onClick={() => {
-                        setSimPlaying(false);
-                        setSimProgress(0);
-                      }}
-                      className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
-                      title="Reset to Raw Board"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-1">
-                      <span className="text-slate-400">Progress</span>
-                      <span className="font-mono text-amber-300">{Math.round(simProgress * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.005}
-                      value={simProgress}
-                      onChange={(e) => {
-                        setSimPlaying(false);
-                        setSimProgress(parseFloat(e.target.value));
-                      }}
-                      className="w-full"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400">Playback Speed</span>
-                    <div className="flex gap-1">
-                      {[4, 12, 30, 60].map((sp) => (
-                        <button
-                          key={sp}
-                          onClick={() => setSimSpeed(sp)}
-                          className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
-                            simSpeed === sp
-                              ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                              : 'bg-slate-950 border-slate-700 text-slate-400'
-                          }`}
-                        >
-                          {sp}×
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </section>
-
-                {/* Inspection View Shaders */}
-                <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                      Inspection View
-                    </h2>
-                    <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={showToolpaths}
-                        onChange={(e) => setShowToolpaths(e.target.checked)}
-                        className="accent-cyan-400"
-                      />
-                      Show Cut Lines
-                    </label>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    {(
-                      [
-                        ['material', 'Realistic Material', 'Wood grain & metal PBR'],
-                        ['clay', 'Studio Sculpt Clay', 'Ultra-crisp detail check'],
-                        ['heatmap', 'Depth Heatmap', 'See highs & lows'],
-                        ['rest_diff', 'Accuracy Check', 'Green=Exact, Red=Error'],
-                        ['scallop', 'Sanding Map', 'See steep walls'],
-                      ] as Array<[ShaderMode, string, string]>
-                    ).map(([mode, title, sub]) => (
+                {/* Clean 2-mode switch: Finished IRL Look vs. Live Cut Replay */}
+                <div className="grid grid-cols-2 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                  {(
+                    [
+                      ['finished', 'Finished Preview', Eye],
+                      ['replay', 'Cut Replay', Play],
+                    ] as const
+                  ).map(([m, label, Icon]) => {
+                    const active = previewMode === m;
+                    return (
                       <button
-                        key={mode}
-                        onClick={() => setShaderMode(mode)}
-                        className={`p-2 rounded-lg border text-left transition-colors cursor-pointer ${
-                          shaderMode === mode
-                            ? 'bg-amber-500/15 border-amber-400 text-white'
-                            : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setPreviewMode(m);
+                          if (m === 'finished') {
+                            setSimPlaying(false);
+                          } else if (simProgress >= 0.99) {
+                            setSimProgress(0);
+                          }
+                        }}
+                        className={`flex items-center justify-center gap-1.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-slate-800 text-amber-300 border border-amber-500/45'
+                            : 'text-slate-400 hover:text-slate-200 border border-transparent'
                         }`}
                       >
-                        <div className="text-xs font-medium">{title}</div>
-                        <div className="text-[10px] text-slate-400">{sub}</div>
+                        <Icon className="w-3.5 h-3.5" />
+                        {label}
                       </button>
-                    ))}
-                  </div>
-                </section>
+                    );
+                  })}
+                </div>
+
+                {previewMode === 'finished' ? (
+                  <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                        Finished Piece Quality
+                      </h2>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                          gcodePreviewLoading
+                            ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                            : previewStage === 'final' && gcodePreview && !gcodePreview.stale
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : previewStage === 'design'
+                                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                                : previewStage === 'rough'
+                                  ? 'bg-blue-500/15 border-blue-500/40 text-blue-300'
+                                  : 'bg-slate-950 border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {gcodePreviewLoading
+                          ? 'Simulating…'
+                          : previewStage === 'design'
+                            ? 'Raw Design'
+                            : previewStage === 'rough'
+                              ? 'After Roughing'
+                              : gcodePreview && !gcodePreview.stale
+                                ? `Pure G-Code • ${gcodePreview.surface.width}px`
+                                : 'Browser Draft'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                      {(
+                        [
+                          ['high', 'High G-Code', '~840px IRL • Default'],
+                          ['ultra', 'Ultra IRL', '~1360px IRL • Fine'],
+                        ] as const
+                      ).map(([q, title, sub]) => {
+                        const active = previewQuality === q;
+                        return (
+                          <button
+                            key={q}
+                            type="button"
+                            disabled={gcodePreviewLoading}
+                            onClick={() => {
+                              if (gcodePreview && !gcodePreview.stale && gcodePreview.quality === q) {
+                                setPreviewQuality(q);
+                                setPreviewStage('final');
+                              } else {
+                                renderTrueGcodePreview(q);
+                              }
+                            }}
+                            className={`py-1.5 px-1.5 rounded text-center transition-colors cursor-pointer disabled:opacity-50 ${
+                              active
+                                ? 'bg-slate-800 text-amber-300 border border-amber-500/45'
+                                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                            }`}
+                          >
+                            <div className="text-[11px] font-semibold leading-tight">{title}</div>
+                            <div className="text-[9px] text-slate-400 mt-0.5">{sub}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {gcodePreviewLoading ? (
+                      <div className="w-full py-2 px-3 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 font-semibold text-xs flex items-center justify-center gap-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Building true {previewQuality === 'ultra' ? '1360px' : '840px'} G-code preview…
+                      </div>
+                    ) : !daemonConnected ? (
+                      <div className="text-[10px] text-slate-400 bg-slate-950/70 border border-slate-800 rounded-md px-2.5 py-1.5">
+                        Showing standalone draft — start <span className="font-mono text-slate-300">cnc-daemon</span> for automatic Pure G-Code IRL previews.
+                      </div>
+                    ) : !gcodePreview || gcodePreview.stale ? (
+                      <button
+                        type="button"
+                        onClick={() => renderTrueGcodePreview(previewQuality)}
+                        className="w-full py-2 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Update Pure G-Code Preview
+                      </button>
+                    ) : null}
+
+                    {gcodePreview && (
+                      <div className="text-[10px] text-slate-400 flex items-center justify-between bg-slate-950/70 border border-slate-800 rounded-md px-2.5 py-1.5 font-mono">
+                        <span>
+                          {gcodePreview.surface.width}×{gcodePreview.surface.height} ({gcodePreview.cellMm.toFixed(2)}mm/px)
+                        </span>
+                        <span>
+                          {gcodePreview.moves.toLocaleString()} moves • {(gcodePreview.elapsedMs / 1000).toFixed(1)}s
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Compare Stage: Final Carve vs After Rough vs Raw Design */}
+                    <div className="space-y-1">
+                      <div className="text-[10px] text-slate-400 uppercase tracking-wider">Compare Against</div>
+                      <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 text-[11px]">
+                        {(
+                          [
+                            ['final', 'Final Carve'],
+                            ['rough', 'After Rough'],
+                            ['design', 'Raw Design'],
+                          ] as const
+                        ).map(([st, lbl]) => {
+                          const disabled = st === 'rough' && !camResult?.roughSurface && !gcodePreview?.roughSurface;
+                          return (
+                            <button
+                              key={st}
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => setPreviewStage(st)}
+                              className={`py-1 rounded font-medium transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                                previewStage === st
+                                  ? 'bg-slate-800 text-white border border-slate-700'
+                                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Studio Raking Light Angle & Wood Finish */}
+                    <div className="pt-2 border-t border-slate-800 space-y-2">
+                      {material.woodShader && (
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400">Wood Finish</span>
+                          <div className="flex gap-1 bg-slate-950 p-0.5 rounded-md border border-slate-800">
+                            {(
+                              [
+                                ['raw', 'Raw Wood'],
+                                ['satin', 'Satin Oil'],
+                              ] as const
+                            ).map(([f, lbl]) => (
+                              <button
+                                key={f}
+                                type="button"
+                                onClick={() => setWoodFinish(f)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
+                                  woodFinish === f
+                                    ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
+                                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                                }`}
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-slate-400 flex items-center gap-1.5">
+                            <Sun className="w-3.5 h-3.5 text-amber-400" />
+                            Shop Raking Light
+                          </span>
+                          <span className="font-mono text-slate-300">{lightAngleDeg}°</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={360}
+                          step={5}
+                          value={lightAngleDeg}
+                          onChange={(e) => setLightAngleDeg(parseInt(e.target.value))}
+                          className="w-full"
+                        />
+                      </div>
+                    </div>
+                  </section>
+                ) : (
+                  <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        Virtual Machine Cut
+                      </h2>
+                      <span className="text-[10px] font-mono text-amber-300 truncate max-w-[180px]">
+                        {(() => {
+                          if (!toolpaths.length) return 'No passes';
+                          if (simProgress <= 0.001) return 'Blank Board (0%)';
+                          if (simProgress >= 0.999) return 'Cut Complete';
+                          const lens = toolpaths.map((tp) => {
+                            let d = 0;
+                            for (let i = 1; i < tp.moves.length; i++) {
+                              const a = tp.moves[i - 1], b = tp.moves[i];
+                              const raw = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+                              d += b.kind === 'cut' || b.kind === 'plunge' ? raw : raw * 0.32;
+                            }
+                            return Math.max(1e-3, d);
+                          });
+                          const total = lens.reduce((a, b) => a + b, 0);
+                          let cursor = simProgress * total;
+                          for (let i = 0; i < toolpaths.length; i++) {
+                            if (cursor <= lens[i] || i === toolpaths.length - 1) {
+                              return `Pass ${i + 1}/${toolpaths.length}: ${toolpaths[i].name.split('(')[0].trim()}`;
+                            }
+                            cursor -= lens[i];
+                          }
+                          return toolpaths[0].name;
+                        })()}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={() => {
+                          if (simProgress >= 0.99) setSimProgress(0);
+                          setSimPlaying((p) => !p);
+                        }}
+                        className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                      >
+                        {simPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                        {simPlaying ? 'Pause Cut' : simProgress >= 0.99 ? 'Replay from Blank' : 'Play Cut'}
+                      </button>
+                      <button
+                        onClick={() => {
+                          setSimPlaying(false);
+                          setSimProgress(0);
+                        }}
+                        className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                        title="Reset to Blank Board"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between text-[11px] mb-1">
+                        <span className="text-slate-400">Cut Progress</span>
+                        <span className="font-mono text-amber-300">{Math.round(simProgress * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.005}
+                        value={simProgress}
+                        onChange={(e) => {
+                          setSimPlaying(false);
+                          setSimProgress(parseFloat(e.target.value));
+                        }}
+                        className="w-full"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400">Playback Speed</span>
+                      <div className="flex gap-1">
+                        {[1, 4, 12, 30].map((sp) => (
+                          <button
+                            key={sp}
+                            onClick={() => setSimSpeed(sp)}
+                            className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                              simSpeed === sp
+                                ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                                : 'bg-slate-950 border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            {sp}×
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-slate-800 flex items-center justify-between">
+                      <label
+                        className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer"
+                        title="Overlay toolpath lines during Cut Replay (Tab 2 always shows toolpaths)"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={showPreviewToolpaths}
+                          onChange={(e) => setShowPreviewToolpaths(e.target.checked)}
+                        />
+                        Overlay Cut Lines
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSimPlaying(false);
+                          setPreviewMode('finished');
+                        }}
+                        className="text-[11px] text-amber-300 hover:text-amber-200 font-medium cursor-pointer"
+                      >
+                        Back to Finished →
+                      </button>
+                    </div>
+                  </section>
+                )}
 
                 {/* Automated Pre-Flight Safety Gate with 1-Click Auto-Fix! */}
                 <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
@@ -3019,10 +3666,15 @@ export default function App() {
             {tab === 'machine' && (
               <>
                 <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                    <FileCode2 className="w-3.5 h-3.5 text-amber-400" />
-                    Export Universal G-Code
-                  </h2>
+                  <div>
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                      <FileCode2 className="w-3.5 h-3.5 text-amber-400" />
+                      Option A: Save G-Code Files
+                    </h2>
+                    <p className="text-[10px] text-slate-500 mt-0.5">
+                      Take .nc files to gSender, Carbide Motion, Candle, UGS, or USB stick
+                    </p>
+                  </div>
 
                   <select
                     value={dialect}
@@ -3058,10 +3710,11 @@ export default function App() {
                       <button
                         onClick={() => handleExportProductionGcode(false)}
                         disabled={exportingFullRes || toolpaths.length === 0}
-                        className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium text-[11px] cursor-pointer"
+                        title="Only use if your machine has an Automatic Tool Changer (ATC) or a single bit"
+                        className="flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium text-[10px] cursor-pointer"
                       >
-                        <Download className="w-3 h-3" />
-                        Combined File (ATC)
+                        <Download className="w-3 h-3 shrink-0" />
+                        <span className="truncate">Single File (Auto Changer)</span>
                       </button>
                       <button
                         onClick={() =>
@@ -3073,20 +3726,22 @@ export default function App() {
                         disabled={!setupSheet}
                         className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-medium text-[11px] cursor-pointer"
                       >
-                        <FileText className="w-3 h-3" />
+                        <FileText className="w-3 h-3 shrink-0" />
                         Setup Sheet
                       </button>
                     </div>
 
                     {/* Individual Per-Tool Quick Downloads (Ideal for manual bit swaps!) */}
                     {perToolFiles.length > 1 && (
-                      <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2 space-y-1">
+                      <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2 space-y-1.5">
                         <div className="text-[10px] text-emerald-300 font-medium">
-                          Separate files per bit (safest for manual tool changes & Z re-zeroing):
+                          Separate files per bit (safest for manual bit changes & Z re-zeroing):
                         </div>
                         {perToolFiles.map((pf) => (
                           <div key={pf.filename} className="flex items-center justify-between gap-2 text-[10px]">
-                            <span className="text-slate-300 truncate">{pf.toolLabel}</span>
+                            <span className="text-slate-300 leading-snug break-words min-w-0" title={pf.toolLabel}>
+                              {pf.toolLabel}
+                            </span>
                             <button
                               onClick={() => downloadText(pf.filename, pf.gcode)}
                               className="shrink-0 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 font-mono cursor-pointer"
@@ -3099,7 +3754,7 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="rounded-lg bg-slate-950 border border-slate-800 p-2 font-mono text-[10px] leading-relaxed text-slate-300 max-h-32 overflow-auto whitespace-pre">
+                  <div className="rounded-lg bg-slate-950 border border-slate-800 p-2 font-mono text-[10px] leading-relaxed text-slate-300 max-h-32 overflow-y-auto overflow-x-auto whitespace-pre-wrap break-all">
                     {camComputing
                       ? 'Generating G-code...'
                       : gcode
@@ -3113,22 +3768,27 @@ export default function App() {
 
                 {/* Live Machine Control + Real USB Serial Port Selector */}
                 <section className="rounded-xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
-                      <Activity className="w-3.5 h-3.5 text-emerald-400" />
-                      Live CNC Control ({unit})
-                    </h2>
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
-                        machineStatus.state === 'Alarm'
-                          ? 'bg-red-500/20 text-red-300'
-                          : machineStatus.state === 'Run'
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : 'bg-slate-800 text-slate-300'
-                      }`}
-                    >
-                      {machineStatus.state}
-                    </span>
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                        <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                        Option B: Run Live ({unit})
+                      </h2>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${
+                          machineStatus.state === 'Alarm'
+                            ? 'bg-red-500/20 text-red-300'
+                            : machineStatus.state === 'Run'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {machineStatus.state}
+                      </span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 mt-0.5">
+                      Connect your CNC directly over USB, or dry-run safely on VIRTUAL-CNC
+                    </p>
                   </div>
 
                   {/* USB Serial / Virtual Port Connection Row */}
@@ -3494,20 +4154,39 @@ export default function App() {
             clamps={clamps}
             targetRelief={targetRelief}
             normalSourceRelief={normalSourceRelief}
-            simulatedSurface={tab === 'relief' || !camResult ? null : camResult.finalSurface}
+            simulatedSurface={
+              tab === 'relief'
+                ? null
+                : tab === 'simulate' && previewMode === 'replay'
+                  ? (gcodePreview?.surface ?? camResult?.finalSurface ?? null)
+                  : previewStage === 'design'
+                    ? null
+                    : previewStage === 'rough'
+                      ? (gcodePreview?.roughSurface ?? camResult?.roughSurface ?? camResult?.finalSurface ?? null)
+                      : gcodePreview
+                        ? gcodePreview.surface
+                        : camResult?.finalSurface ?? null
+            }
             toolpaths={toolpaths}
-            showToolpaths={tab !== 'relief' && showToolpaths && !camDirty}
+            showToolpaths={
+              !camDirty &&
+              (tab === 'cam' ||
+                tab === 'machine' ||
+                (tab === 'simulate' && previewMode === 'replay' && showPreviewToolpaths))
+            }
             showClamps={showClamps}
-            showCutter={tab !== 'relief'}
+            showCutter={tab === 'machine' || (tab === 'simulate' && previewMode === 'replay')}
             showRulers={showRulers}
             unit={unit}
             boardMarginMm={debouncedMods.board_margin_mm}
-            svgOverlay={svgDoc && svgCarve.enabled ? { doc: svgDoc, marginMm: svgCarve.marginMm } : null}
+            svgOverlay={viewportSvgOverlay}
             shaderMode={shaderMode}
-            simProgress={tab === 'relief' ? 1 : simProgress}
+            simProgress={tab === 'simulate' && previewMode === 'replay' ? simProgress : 1}
             activeTool={svgDoc && svgCarve.enabled && !enableFinishing ? svgTool : enableFinishing ? finishTool : roughTool}
-            liveHeadPos={tab === 'machine' ? machineStatus.work_pos : null}
+            liveHeadPos={viewportHeadPos}
             cameraPreset={cameraPreset}
+            lightAngleDeg={lightAngleDeg}
+            woodFinish={woodFinish}
           />
 
           {/* TOP-LEFT FLOATING VIEWPORT HUD (never collides with top-right Rulers!) */}
@@ -3524,6 +4203,36 @@ export default function App() {
               </span>
               <span className="text-slate-600 hidden 2xl:inline shrink-0">|</span>
               <span className="text-slate-300 hidden 2xl:inline truncate">{material.name.split('(')[0].trim()}</span>
+              {tab !== 'relief' && (
+                <>
+                  <span className="text-slate-600 shrink-0">|</span>
+                  <span
+                    className={`whitespace-nowrap font-medium ${
+                      tab === 'simulate' && previewMode === 'replay'
+                        ? 'text-amber-300'
+                        : previewStage === 'design'
+                          ? 'text-slate-300'
+                          : gcodePreviewLoading
+                            ? 'text-amber-300'
+                            : gcodePreview && !gcodePreview.stale
+                              ? 'text-emerald-300'
+                              : 'text-slate-400'
+                    }`}
+                  >
+                    {tab === 'simulate' && previewMode === 'replay'
+                      ? `Cut Replay (${Math.round(simProgress * 100)}%)`
+                      : previewStage === 'design'
+                        ? 'Raw Design'
+                        : previewStage === 'rough'
+                          ? 'After Roughing'
+                          : gcodePreviewLoading
+                            ? 'Simulating G-Code…'
+                            : gcodePreview && !gcodePreview.stale
+                              ? `Pure G-Code (${gcodePreview.surface.width}px)`
+                              : 'Browser Draft'}
+                  </span>
+                </>
+              )}
             </div>
 
             {preflightIssues.length > 0 && (
@@ -3581,6 +4290,7 @@ export default function App() {
                 ['clay', 'Sculpt Clay'],
                 ['heatmap', 'Heatmap'],
                 ['rest_diff', 'Accuracy'],
+                ['scallop', 'Sanding'],
               ] as Array<[ShaderMode, string]>
             ).map(([mode, label]) => (
               <button
