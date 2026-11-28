@@ -44,11 +44,7 @@ const postWorkerMessage = self.postMessage as unknown as (
 self.onmessage = (ev: MessageEvent<CamWorkerRequest>) => {
   const req = ev.data;
   try {
-    const prod = runCamPipeline(req.relief, req.stock, req.machine, req.clamps, {
-      ...req.cfg,
-      fullResProduction: true,
-      skipFinalSurfaceSim: true,
-    });
+    const prod = runCamPipeline(req.relief, req.stock, req.machine, req.clamps, req.cfg);
     const perToolFiles = req.includePerToolFiles
       ? postProcessPerToolFiles(req.projectName, prod.toolpaths, req.stock, req.dialect, req.machine)
       : undefined;
@@ -63,8 +59,14 @@ self.onmessage = (ev: MessageEvent<CamWorkerRequest>) => {
       combinedGcode,
     };
     const transfer: Transferable[] = [];
-    if (prod.roughSurface?.data.buffer) transfer.push(prod.roughSurface.data.buffer);
-    if (prod.finalSurface?.data.buffer && prod.finalSurface !== prod.roughSurface) {
+    if (prod.roughSurface?.data.buffer && prod.roughSurface.data.buffer !== req.relief.data.buffer) {
+      transfer.push(prod.roughSurface.data.buffer);
+    }
+    if (
+      prod.finalSurface?.data.buffer &&
+      prod.finalSurface !== prod.roughSurface &&
+      prod.finalSurface.data.buffer !== req.relief.data.buffer
+    ) {
       transfer.push(prod.finalSurface.data.buffer);
     }
     postWorkerMessage(msg, transfer);

@@ -105,6 +105,14 @@ export async function buildVerifyJob(args: {
 
   // SVG operation: where it may cut, and how deep (design intent from the shape and the chosen mode/depth).
   let svgAllowed: ((x: number, y: number) => number) | null = null;
+  let vcarveCtx: {
+    region: ReturnType<typeof regionFromSvg>['region'];
+    dist: (p: [number, number]) => number;
+    tanHalf: number;
+    capDepth: number;
+    capDist: number;
+    distGrid: Float32Array;
+  } | null = null;
   if (svgOn && cfg.svgDoc && cfg.svgCarve && cfg.svgTool) {
     const doc = cfg.svgDoc, sc = cfg.svgCarve, tool = cfg.svgTool;
     const { ox, oy, iw, ih } = computeSvgBoardRect(doc, W, H, sc.marginMm);
@@ -120,6 +128,17 @@ export async function buildVerifyJob(args: {
     );
     const r = tool.diameter_mm / 2;
     const tanHalf = tool.kind.kind === 'v_bit' ? Math.tan(((tool.kind.included_angle_deg / 2) * Math.PI) / 180) : 1;
+    if (sc.mode === 'v_carve') {
+      const capDepth = Math.min(depth, tool.flute_length_mm || depth);
+      vcarveCtx = {
+        region,
+        dist,
+        tanHalf,
+        capDepth,
+        capDist: capDepth * tanHalf,
+        distGrid: new Float32Array(cols * rows).fill(-1),
+      };
+    }
     svgAllowed = (x, y) => {
       const inside = pointInRegion(region, x, y);
       switch (sc.mode) {
@@ -142,14 +161,96 @@ export async function buildVerifyJob(args: {
       await yieldToUi();
       lastYield = performance.now();
     }
+    const y = ((j + 0.5) * H) / rows;
     for (let i = 0; i < cols; i++) {
-      const x = ((i + 0.5) * W) / cols, y = ((j + 0.5) * H) / rows;
+      const x = ((i + 0.5) * W) / cols;
+      const idx = j * cols + i;
       // Each operation may cut down to its own floor; the lowest of them is what the design allows here.
       const reliefZ = has3d ? sampleRelief(relief, x, y) : 0;
       let allowed = has3d ? reliefZ : 0;
-      if (svgAllowed) allowed = Math.min(allowed, svgAllowed(x, y));
-      protect[j * cols + i] = allowed;
-      if (expected) expected[j * cols + i] = reliefZ;
+      if (vcarveCtx) {
+        if (pointInRegion(vcarveCtx.region, x, y)) {
+          const d = vcarveCtx.dist([x, y]);
+          vcarveCtx.distGrid[idx] = d;
+          allowed = Math.min(allowed, -Math.min(vcarveCtx.capDepth, d / vcarveCtx.tanHalf));
+        }
+      } else if (svgAllowed) {
+        allowed = Math.min(allowed, svgAllowed(x, y));
+      }
+      protect[idx] = allowed;
+      if (expected) expected[idx] = reliefZ;
+    }
+  }
+
+  // V-carve medial-axis ridge refinement: a V-groove's deepest cut is a razor-thin 1D crease where `dist` peaks.
+  // When that ridge runs halfway between two `protect` cell centers (especially on larger boards where cell >= 0.15 mm),
+  // cell-center sampling underestimates the true continuous V-apex by up to (cell / 2) / tan(halfAngle) (~0.10-0.16 mm),
+  // causing false-positive gouge alarms on exact medial-axis cuts.
+  // For medial-axis ridge cells ONLY (where the 2nd difference of `dist` is strictly concave), find the true max `dist`
+  // strictly inside that cell's physical footprint [cx - hx, cx + hx] x [cy - hy, cy + hy] using exact `pointInRegion` + `dist`.
+  // This never invents depth outside the real continuous design and leaves straight outer walls 100% untouched.
+  if (vcarveCtx) {
+    const { region, dist, tanHalf, capDepth, capDist, distGrid } = vcarveCtx;
+    const dx = W / cols;
+    const dy = H / rows;
+    const hx = dx * 0.5;
+    const hy = dy * 0.5;
+    const ridgeThresh = 0.04 * Math.max(dx, dy);
+    const valAt = (ci: number, cj: number) => {
+      if (ci < 0 || cj < 0 || ci >= cols || cj >= rows) return 0;
+      const v = distGrid[cj * cols + ci];
+      return v > 0 ? v : 0;
+    };
+    for (let j = 0; j < rows; j++) {
+      if (performance.now() - lastYield > 30) {
+        await yieldToUi();
+        lastYield = performance.now();
+      }
+      const cy = (j + 0.5) * dy;
+      const rowOff = j * cols;
+      for (let i = 0; i < cols; i++) {
+        const idx = rowOff + i;
+        const d0 = distGrid[idx];
+        if (d0 < 0 || d0 >= capDist - 1e-4) continue;
+        const twoD0 = 2 * d0;
+        const isRidge =
+          twoD0 - (valAt(i - 1, j) + valAt(i + 1, j)) > ridgeThresh ||
+          twoD0 - (valAt(i, j - 1) + valAt(i, j + 1)) > ridgeThresh ||
+          twoD0 - (valAt(i - 1, j - 1) + valAt(i + 1, j + 1)) > ridgeThresh ||
+          twoD0 - (valAt(i + 1, j - 1) + valAt(i - 1, j + 1)) > ridgeThresh;
+        if (!isRidge) continue;
+
+        const cx = (i + 0.5) * dx;
+        const minX = cx - hx, maxX = cx + hx;
+        const minY = cy - hy, maxY = cy + hy;
+        let bx = cx, by = cy, bestD = d0;
+        let sx = hx, sy = hy;
+        for (let iter = 0; iter < 3; iter++) {
+          let nbx = bx, nby = by;
+          for (let oy = -1; oy <= 1; oy++) {
+            const qy = Math.min(maxY, Math.max(minY, by + oy * sy));
+            for (let ox = -1; ox <= 1; ox++) {
+              if (ox === 0 && oy === 0) continue;
+              const qx = Math.min(maxX, Math.max(minX, bx + ox * sx));
+              if (!pointInRegion(region, qx, qy)) continue;
+              const qd = dist([qx, qy]);
+              if (qd > bestD) {
+                bestD = qd;
+                nbx = qx;
+                nby = qy;
+              }
+            }
+          }
+          bx = nbx;
+          by = nby;
+          if (bestD >= capDist) break;
+          sx /= 3;
+          sy /= 3;
+        }
+        if (bestD > d0) {
+          protect[idx] = Math.min(protect[idx], -Math.min(capDepth, bestD / tanHalf));
+        }
+      }
     }
   }
 

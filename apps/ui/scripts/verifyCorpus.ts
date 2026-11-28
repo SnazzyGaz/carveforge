@@ -300,6 +300,22 @@ const appCases: AppCase[] = [
   svgApp('app-open-strokes-engrave', [[[0.1, 0.2], [0.5, 0.8], [0.9, 0.2]], [[0.2, 0.5], [0.8, 0.5]]], 'profile_on', tool('flat-3.175'), 1.5, false),
   svgApp('app-O-pocket', O, 'pocket', tool('flat-3.175'), 3),
   svgApp('app-star-vcarve', STAR, 'v_carve', tool('vbit-60'), 6),
+  (() => {
+    // Large board (220x260mm -> protect cell ~0.24mm) V-carve: exercises medial-axis ridge refinement so sharp V-apices never false-fail.
+    const s = stockOf(220, 260);
+    const t = tool('vbit-60');
+    return {
+      name: 'app-large-board-vcarve',
+      stock: s,
+      cfg: {
+        ...baseCfg(t),
+        svgDoc: svgDocFromPolys('app-large-board-vcarve', E_LETTER, true),
+        svgCarve: { enabled: true, mode: 'v_carve' as SvgCutMode, toolId: t.id, cutDepthMm: 6, marginMm: 10, tabsEnabled: false },
+        svgTool: t,
+        svgFeeds: feeds(t),
+      },
+    };
+  })(),
   svgApp('app-C-profile-outside', C_SHAPE, 'profile_outside', tool('flat-3.175'), 6),
   {
     name: 'app-medallion-rest-clear-floor', stock: stockOf(80, 80),

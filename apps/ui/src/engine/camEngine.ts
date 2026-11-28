@@ -710,26 +710,106 @@ export interface CamPipelineConfig {
 /** Lowers the preview surface along the given moves with the tool's real profile (what the cut will look like). */
 function stampMovesOnSurface(surface: Heightfield, moves: ToolpathMove[], tool: Tool): void {
   const { width: W, height: H, size_x_mm: sx, size_y_mm: sy, data } = surface;
-  const dx = sx / Math.max(1, W - 1), dy = sy / Math.max(1, H - 1);
-  const R = tool.diameter_mm / 2;
-  const ri = Math.ceil(R / dx) + 1, rj = Math.ceil(R / dy) + 1;
+  const dx = sx / Math.max(1, W - 1);
+  const dy = sy / Math.max(1, H - 1);
+  const invDx = 1 / Math.max(1e-6, dx);
+  const invDy = 1 / Math.max(1e-6, dy);
+  const R = tool.diameter_mm * 0.5;
+  const RSq = R * R;
+  const fluteLen = Math.max(0, tool.flute_length_mm);
+  const stepMm = Math.min(dx, dy) * 0.5;
+
+  // Precompute trig-free cutter constants + exact depth-pruned contact radius so shallow V-bit/ball cuts skip air cells!
+  const k = tool.kind;
+  let kType = 0; // 0=flat, 1=ball, 2=bull, 3=vbit, 4=tbn
+  let tanHalf = 0, invTanHalf = 0;
+  let flatR = 0, flatRSq = 0, rc = 0, rcSq = 0;
+  let rt = 0, rtSq = 0, rT = 0, rTSq = 0, hT = 0, tanA = 0, invTanA = 0;
+  if (k.kind === 'ball_nose') {
+    kType = 1;
+  } else if (k.kind === 'bull_nose') {
+    kType = 2;
+    rc = Math.max(0, Math.min(R, k.corner_radius_mm));
+    rcSq = rc * rc;
+    flatR = Math.max(0, R - rc);
+    flatRSq = flatR * flatR;
+  } else if (k.kind === 'v_bit') {
+    kType = 3;
+    const half = Math.max(0.05, ((k.included_angle_deg * 0.5) * Math.PI) / 180);
+    tanHalf = Math.tan(half);
+    invTanHalf = 1 / tanHalf;
+  } else if (k.kind === 'tapered_ball_nose') {
+    kType = 4;
+    rt = Math.max(0.05, Math.min(R, k.tip_radius_mm));
+    rtSq = rt * rt;
+    const a = (k.side_angle_deg * Math.PI) / 180;
+    tanA = Math.max(1e-4, Math.tan(a));
+    invTanA = 1 / tanA;
+    rT = Math.min(R, rt * Math.cos(a));
+    rTSq = rT * rT;
+    hT = rt * (1 - Math.sin(a));
+  }
+
   let prev: ToolpathMove | null = null;
-  for (const mv of moves) {
-    if (prev && (mv.kind === 'cut' || mv.kind === 'plunge') && Math.min(prev.z, mv.z) < 0) {
+  for (let mIdx = 0; mIdx < moves.length; mIdx++) {
+    const mv = moves[mIdx];
+    if (prev && (mv.kind === 'cut' || mv.kind === 'plunge') && (prev.z < 0 || mv.z < 0)) {
       const len = Math.hypot(mv.x - prev.x, mv.y - prev.y);
-      const n = Math.max(1, Math.ceil(len / (Math.min(dx, dy) * 0.5)));
-      for (let k = 0; k <= n; k++) {
-        const t = k / n;
-        const x = prev.x + (mv.x - prev.x) * t, y = prev.y + (mv.y - prev.y) * t, z = prev.z + (mv.z - prev.z) * t;
+      const n = Math.max(1, Math.ceil(len / stepMm));
+      for (let s = 0; s <= n; s++) {
+        const t = s / n;
+        const x = prev.x + (mv.x - prev.x) * t;
+        const y = prev.y + (mv.y - prev.y) * t;
+        const z = prev.z + (mv.z - prev.z) * t;
         if (z >= 0) continue;
-        const ci = Math.round(x / dx), cj = Math.round(y / dy);
-        for (let j = Math.max(0, cj - rj); j <= Math.min(H - 1, cj + rj); j++)
-          for (let i = Math.max(0, ci - ri); i <= Math.min(W - 1, ci + ri); i++) {
-            const h = toolProfileHeightAtRadius(tool, Math.hypot(i * dx - x, j * dy - y));
-            if (h === null) continue;
-            const idx = j * W + i;
-            if (z + h < data[idx]) data[idx] = z + h;
+        const depth = -z;
+        let activeR = R;
+        if (kType === 3) {
+          activeR = Math.min(R, depth * tanHalf);
+        } else if (kType === 1 && depth < R) {
+          activeR = Math.sqrt(Math.max(0, RSq - (R - depth) * (R - depth)));
+        } else if (kType === 4) {
+          activeR =
+            depth <= hT
+              ? Math.min(R, Math.sqrt(Math.max(0, rtSq - (rt - depth) * (rt - depth))))
+              : Math.min(R, rT + (depth - hT) * tanA);
+        }
+        const activeRSq = (activeR + 1e-6) * (activeR + 1e-6);
+        const ci = Math.round(x * invDx);
+        const cj = Math.round(y * invDy);
+        const ri = Math.ceil(activeR * invDx) + 1;
+        const rj = Math.ceil(activeR * invDy) + 1;
+        const j0 = cj - rj > 0 ? cj - rj : 0;
+        const j1 = cj + rj < H - 1 ? cj + rj : H - 1;
+        const i0 = ci - ri > 0 ? ci - ri : 0;
+        const i1 = ci + ri < W - 1 ? ci + ri : W - 1;
+        for (let j = j0; j <= j1; j++) {
+          const rdy = j * dy - y;
+          const rdy2 = rdy * rdy;
+          const row = j * W;
+          for (let i = i0; i <= i1; i++) {
+            const rdx = i * dx - x;
+            const r2 = rdx * rdx + rdy2;
+            if (r2 > activeRSq) continue;
+            let h = 0;
+            if (kType === 1) {
+              h = R - Math.sqrt(Math.max(0, RSq - r2));
+            } else if (kType === 2) {
+              if (r2 > flatRSq) {
+                const d = Math.sqrt(r2) - flatR;
+                h = rc - Math.sqrt(Math.max(0, rcSq - d * d));
+              }
+            } else if (kType === 3) {
+              h = Math.sqrt(r2) * invTanHalf;
+            } else if (kType === 4) {
+              if (r2 <= rTSq) h = rt - Math.sqrt(Math.max(0, rtSq - r2));
+              else h = Math.min(fluteLen, hT + (Math.sqrt(r2) - rT) * invTanA);
+            }
+            const cand = z + h;
+            const idx = row + i;
+            if (cand < data[idx]) data[idx] = cand;
           }
+        }
       }
     }
     prev = mv;

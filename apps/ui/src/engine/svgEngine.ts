@@ -1,4 +1,5 @@
 import type { SvgIslandMode, SvgPolyline, SvgPuffProfile, SvgVectorDocument } from './types';
+import { flattenSvgPathD } from './svgPathParser';
 
 const SVG_MASK_RES = 512;
 
@@ -218,17 +219,28 @@ export async function parseSvgDocument(
       }
     }
 
-    // 1. Sample exact vector polylines from all geometric elements
+    // 1. Sample exact vector polylines from all geometric elements.
+    //    `<path>` elements use our pure-JS adaptive curve flattener (30x+ faster than Blink's getPointAtLength
+    //    and zero 360-point chord distortion on complex curves); primitive shapes fall back to DOM sampling.
     const polylines: SvgPolyline[] = [];
     const rootCtmInv = imported.getScreenCTM()?.inverse();
     const geomEls = imported.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line');
+    const vbMax = Math.max(1e-5, vbW, vbH);
+    const invVbW = 1 / Math.max(1e-5, vbW);
+    const invVbH = 1 / Math.max(1e-5, vbH);
+    const pathChordTol = Math.max(1e-4, vbMax * 0.00018);
 
-    const sampleElement = (el: SVGGeometryElement) => {
+    const sampleElement = (el: SVGGeometryElement, cachedRelMatrix?: DOMMatrix | null) => {
       const total = el.getTotalLength();
       if (!Number.isFinite(total) || total < 1e-3) return;
-      const ctm = el.getScreenCTM();
-      const relMatrix = rootCtmInv && ctm ? rootCtmInv.multiply(ctm) : null;
-      const steps = Math.min(360, Math.max(16, Math.ceil(total / Math.max(0.4, Math.max(vbW, vbH) / 260))));
+      const relMatrix =
+        cachedRelMatrix !== undefined
+          ? cachedRelMatrix
+          : (() => {
+              const ctm = el.getScreenCTM();
+              return rootCtmInv && ctm ? rootCtmInv.multiply(ctm) : null;
+            })();
+      const steps = Math.min(2048, Math.max(16, Math.ceil(total / Math.max(0.25, vbMax / 360))));
       const pts: Array<[number, number]> = [];
       for (let i = 0; i <= steps; i++) {
         const pt = el.getPointAtLength((i / steps) * total);
@@ -240,8 +252,8 @@ export async function parseSvgDocument(
           x = tx;
           y = ty;
         }
-        const nx = (x - vbX) / Math.max(1e-5, vbW);
-        const ny = 1 - (y - vbY) / Math.max(1e-5, vbH);
+        const nx = (x - vbX) * invVbW;
+        const ny = 1 - (y - vbY) * invVbH;
         pts.push([Math.min(1, Math.max(0, nx)), Math.min(1, Math.max(0, ny))]);
       }
       if (pts.length >= 2) {
@@ -255,18 +267,47 @@ export async function parseSvgDocument(
     geomEls.forEach((node) => {
       if (node.tagName.toLowerCase() === 'path') {
         const d = node.getAttribute('d') || '';
-        const subs = splitSvgPathSubpaths(d);
-        if (subs.length === 1) {
-          sampleElement(node as SVGGeometryElement);
-        } else {
-          for (const sub of subs) {
+        const nodeCtm = (node as SVGGeometryElement).getScreenCTM();
+        const relMatrix = rootCtmInv && nodeCtm ? rootCtmInv.multiply(nodeCtm) : null;
+        // Scale chord tolerance by inverse matrix scale so heavily-scaled paths stay crisp in viewBox space
+        const matScale = relMatrix
+          ? Math.max(1e-4, Math.hypot(relMatrix.a, relMatrix.b), Math.hypot(relMatrix.c, relMatrix.d))
+          : 1;
+        const subpaths = flattenSvgPathD(d, pathChordTol / matScale);
+        if (subpaths.length > 0) {
+          for (const sub of subpaths) {
+            const pts: Array<[number, number]> = new Array(sub.points.length);
+            for (let i = 0; i < sub.points.length; i++) {
+              let x = sub.points[i][0];
+              let y = sub.points[i][1];
+              if (relMatrix) {
+                const tx = relMatrix.a * x + relMatrix.c * y + relMatrix.e;
+                const ty = relMatrix.b * x + relMatrix.d * y + relMatrix.f;
+                x = tx;
+                y = ty;
+              }
+              const nx = (x - vbX) * invVbW;
+              const ny = 1 - (y - vbY) * invVbH;
+              pts[i] = [Math.min(1, Math.max(0, nx)), Math.min(1, Math.max(0, ny))];
+            }
+            if (pts.length >= 2) {
+              const first = pts[0];
+              const last = pts[pts.length - 1];
+              const closed = sub.closed || Math.hypot(first[0] - last[0], first[1] - last[1]) < 0.015;
+              polylines.push({ points: pts, closed });
+            }
+          }
+        } else if (d.trim().length > 0) {
+          // Safety fallback for any exotic/malformed path string
+          const subs = splitSvgPathSubpaths(d);
+          if (subs.length === 1) {
+            sampleElement(node as SVGGeometryElement, relMatrix);
+          } else {
             const temp = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            temp.setAttribute('d', sub);
-            const tf = node.getAttribute('transform');
-            if (tf) temp.setAttribute('transform', tf);
-            node.parentElement?.appendChild(temp);
-            sampleElement(temp);
-            temp.remove();
+            for (const sub of subs) {
+              temp.setAttribute('d', sub);
+              sampleElement(temp, relMatrix);
+            }
           }
         }
       } else {
@@ -323,13 +364,22 @@ export async function parseSvgDocument(
       darkPixels > 40 && lightPixels > 40 && lightPixels / Math.max(1, opaquePixels) > 0.03;
     const hasText = imported.querySelectorAll('text').length > 0;
 
-    // Check if SVG is primarily stroke-only / unfilled outlines (like CAD/portrait linework)
+    // Check if SVG is primarily stroke-only / unfilled outlines (including inherited fill="none" on parent <g>)
     let strokeOnlyShapes = 0;
     let filledShapes = 0;
     geomEls.forEach((el) => {
-      const fill = (el.getAttribute('fill') || '').toLowerCase();
+      const fillAttr = (el.getAttribute('fill') || '').toLowerCase();
       const style = (el.getAttribute('style') || '').toLowerCase();
-      const fillNone = fill === 'none' || style.includes('fill:none') || style.includes('fill: none');
+      const computedFill =
+        typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? (window.getComputedStyle(el).fill || '').toLowerCase()
+          : '';
+      const fillNone =
+        fillAttr === 'none' ||
+        style.includes('fill:none') ||
+        style.includes('fill: none') ||
+        computedFill === 'none' ||
+        computedFill === 'transparent';
       if (fillNone) strokeOnlyShapes++;
       else filledShapes++;
     });
